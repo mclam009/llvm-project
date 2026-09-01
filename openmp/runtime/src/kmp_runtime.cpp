@@ -7021,12 +7021,17 @@ void __kmp_register_library_startup(void) {
 
 void __kmp_unregister_library(void) {
 
-  // The library can be torn down before it ever registered itself, e.g. when
-  // __kmp_abort_process() runs for a fatal error raised during environment
-  // parsing. There is nothing to unregister then, and __kmp_registration_str
-  // is still NULL, so the strcmp() below would dereference it.
-  if (__kmp_registration_flag == 0)
+  // Claim the unregistration. Teardown can be entered concurrently from
+  // library shutdown, __kmp_abort_process() and the signal handler, none of
+  // which share a lock, and the library may never have registered itself at
+  // all (e.g. a fatal error raised before registration). Atomically take
+  // ownership of __kmp_registration_str so exactly one caller runs the
+  // teardown below; the others return without touching the freed string.
+  char *reg_str = __kmp_registration_str;
+  if (reg_str == NULL ||
+      !KMP_COMPARE_AND_STORE_PTR(&__kmp_registration_str, reg_str, NULL))
     return;
+  __kmp_registration_flag = 0;
 
   char *name = __kmp_reg_status_name();
   char *value = NULL;
@@ -7062,9 +7067,7 @@ void __kmp_unregister_library(void) {
   value = __kmp_env_get(name);
 #endif
 
-  KMP_DEBUG_ASSERT(__kmp_registration_flag != 0);
-  KMP_DEBUG_ASSERT(__kmp_registration_str != NULL);
-  if (value != NULL && strcmp(value, __kmp_registration_str) == 0) {
+  if (value != NULL && strcmp(value, reg_str) == 0) {
 //  Ok, this is our variable. Delete it.
 #if defined(KMP_USE_SHM)
     if (__kmp_shm_available) {
@@ -7088,12 +7091,9 @@ void __kmp_unregister_library(void) {
   temp_reg_status_file_name = nullptr;
 #endif
 
-  KMP_INTERNAL_FREE(__kmp_registration_str);
+  KMP_INTERNAL_FREE(reg_str);
   KMP_INTERNAL_FREE(value);
   KMP_INTERNAL_FREE(name);
-
-  __kmp_registration_flag = 0;
-  __kmp_registration_str = NULL;
 
 } // __kmp_unregister_library
 
