@@ -150,10 +150,21 @@
 #  define _LIBCPP_EXCEPTIONS_SIG e
 #endif
 
+// pstl-omp: a translation unit selects the OpenMP backend of the parallel algorithms (-D_LIBCPP_PSTL_BACKEND_OPENMP)
+// over the backend of __config_site, and can be linked with translation units that do not. The parallel algorithms
+// that both instantiate with the same arguments then differ in the backend that they call, so the selection is part
+// of the signature (a "p" after the others): with one signature the linker would keep one of the two definitions, and
+// the calls of the other translation units would run on its backend. The signature without the macro is unchanged.
+#if defined(_LIBCPP_PSTL_BACKEND_OPENMP)
+#  define _LIBCPP_PSTL_OPENMP_SIG(_Sig) _LIBCPP_CONCAT(_Sig, p)
+#else
+#  define _LIBCPP_PSTL_OPENMP_SIG(_Sig) _Sig
+#endif
+
 #define _LIBCPP_ODR_SIGNATURE                                                                                          \
-  _LIBCPP_CONCAT(                                                                                                      \
-      _LIBCPP_CONCAT(_LIBCPP_CONCAT(_LIBCPP_HARDENING_SIG, _LIBCPP_ASSERTION_SEMANTIC_SIG), _LIBCPP_EXCEPTIONS_SIG),   \
-      _LIBCPP_VERSION)
+  _LIBCPP_CONCAT(_LIBCPP_PSTL_OPENMP_SIG(_LIBCPP_CONCAT(                                                               \
+                     _LIBCPP_CONCAT(_LIBCPP_HARDENING_SIG, _LIBCPP_ASSERTION_SEMANTIC_SIG), _LIBCPP_EXCEPTIONS_SIG)),  \
+                 _LIBCPP_VERSION)
 
 // This macro marks a symbol as being hidden from libc++'s ABI. This is achieved
 // on two levels:
