@@ -199,6 +199,15 @@ static int32_t getParentIndex(int64_t Type) {
   return ((Type & OMP_TGT_MAPTYPE_MEMBER_OF) >> 48) - 1;
 }
 
+/// Whether entry \p I is the parent of an entry of type \p Type that follows
+/// it closely. The MEMBER_OF field holds the index of the parent plus one,
+/// and for an index past 65534, which the field cannot hold, the index modulo
+/// 65535 plus one (the mapper functions of clang's list items with an
+/// iterator modifier).
+static bool isParentIndex(int64_t Type, int32_t I) {
+  return getParentIndex(Type) == I % 65535;
+}
+
 void *targetAllocExplicit(size_t Size, int DeviceNum, int Kind,
                           const char *Name) {
   ODBG(ODT_Interface) << "Call to " << Name << " for device " << DeviceNum
@@ -576,7 +585,7 @@ int targetDataBegin(ident_t *Loc, DeviceTy &Device, int32_t ArgNum,
     int64_t TgtPadding = 0;
     const int NextI = I + 1;
     if (getParentIndex(ArgTypes[I]) < 0 && NextI < ArgNum &&
-        getParentIndex(ArgTypes[NextI]) == I) {
+        isParentIndex(ArgTypes[NextI], I)) {
       int64_t Alignment = getPartialStructRequiredAlignment(HstPtrBase);
       TgtPadding = (int64_t)HstPtrBegin % Alignment;
       if (TgtPadding) {
