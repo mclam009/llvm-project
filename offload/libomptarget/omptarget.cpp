@@ -652,6 +652,29 @@ int targetDataBegin(ident_t *Loc, DeviceTy &Device, int32_t ArgNum,
       UpdateRef =
           (!FromMapper || I != 0); // subsequently update ref count of pointee
     }
+#ifdef __APPLE__
+    // macOS port: CuMetal binds every kernel pointer argument to the Metal
+    // buffer that contains it, but the base pointer of an array section
+    // (map(tofrom: a[START:LENGTH]), indexed with the host indices) lies START
+    // elements below the device copy. Allocate that distance in front of the
+    // section so the base pointer stays inside the allocation (only address
+    // space is spent: the padding is neither copied nor touched). Every new
+    // mapping gets it, not only the arguments of a target region: a section
+    // that 'target data' or 'target enter data' maps keeps its allocation
+    // when a region inside uses it, and the region's base pointer is computed
+    // from that allocation. HstPtrBase is the pointee's base by now for a
+    // PTR_AND_OBJ entry. Reject sections farther than 1 GiB rather than
+    // leaving a biased pointer outside the allocation.
+    if (TgtPadding == 0 && HstPtrBegin > HstPtrBase) {
+      const uintptr_t SectionOffset =
+          (uintptr_t)HstPtrBegin - (uintptr_t)HstPtrBase;
+      if (SectionOffset > (uintptr_t(1) << 30)) {
+        REPORT() << "array section offset exceeds the 1 GiB padding limit";
+        return OFFLOAD_FAIL;
+      }
+      TgtPadding = (int64_t)SectionOffset;
+    }
+#endif
 
     const bool HasFlagTo = ArgTypes[I] & OMP_TGT_MAPTYPE_TO;
     const bool HasFlagAlways = ArgTypes[I] & OMP_TGT_MAPTYPE_ALWAYS;
