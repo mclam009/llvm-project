@@ -96,10 +96,10 @@ static void printBinary(const OffloadBinary &OB, uint64_t Index,
 
 /// Print the embedded offloading contents of an ObjectFile \p O.
 void llvm::dumpOffloadBinary(const ObjectFile &O, StringRef ArchName) {
-  if (!O.isELF() && !O.isCOFF()) {
-    reportWarning(
-        "--offloading is currently only supported for COFF and ELF targets",
-        O.getFileName());
+  if (!O.isELF() && !O.isCOFF() && !O.isMachO()) {
+    reportWarning("--offloading is currently only supported for COFF, ELF "
+                  "and Mach-O targets",
+                  O.getFileName());
     return;
   }
 
@@ -112,7 +112,9 @@ void llvm::dumpOffloadBinary(const ObjectFile &O, StringRef ArchName) {
   for (uint64_t I = 0, E = Binaries.size(); I != E; ++I)
     printBinary(*Binaries[I].getBinary(), I);
 
-  dumpOffloadBundleFatBinary(O, ArchName);
+  // Offload bundles (HIP fat binaries) are in ELF and COFF files only.
+  if (!O.isMachO())
+    dumpOffloadBundleFatBinary(O, ArchName);
 }
 
 // Given an Object file, collect all Bundles of FatBin Binaries

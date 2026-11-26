@@ -1,0 +1,118 @@
+## Mach-O: an object embeds its offloading binary in __LLVM,__offloading, and
+## the offload wrapper places a linked image in __DATA,__offloading
+## (__DATA,__offload_rel for a relocatable one), which an executable or a
+## dylib keeps. The section holds one offloading binary of an nvptx64 image;
+## the second document is a dylib, which needs an LC_ID_DYLIB.
+# RUN: yaml2obj --docnum=1 %s -DFILETYPE=0x1 -DSEG=__LLVM -DSECT=__offloading -o %t.o
+# RUN: yaml2obj --docnum=1 %s -DFILETYPE=0x1 -DSEG=__DATA -DSECT=__offloading -o %t.wrapped.o
+# RUN: yaml2obj --docnum=1 %s -DFILETYPE=0x1 -DSEG=__DATA -DSECT=__offload_rel -o %t.rel.o
+# RUN: yaml2obj --docnum=1 %s -DFILETYPE=0x2 -DSEG=__DATA -DSECT=__offloading -o %t.exe
+# RUN: yaml2obj --docnum=2 %s -o %t.dylib
+# RUN: llvm-objdump --offloading %t.o 2>&1 | FileCheck %s --implicit-check-not=warning
+# RUN: llvm-objdump --offloading %t.wrapped.o 2>&1 | FileCheck %s --implicit-check-not=warning
+# RUN: llvm-objdump --offloading %t.rel.o 2>&1 | FileCheck %s --implicit-check-not=warning
+# RUN: llvm-objdump --offloading %t.exe 2>&1 | FileCheck %s --implicit-check-not=warning
+# RUN: llvm-objdump --offloading %t.dylib 2>&1 | FileCheck %s --implicit-check-not=warning
+
+## Other sections are not searched.
+# RUN: yaml2obj --docnum=1 %s -DFILETYPE=0x2 -DSEG=__DATA -DSECT=__data -o %t.data.exe
+# RUN: yaml2obj --docnum=1 %s -DFILETYPE=0x2 -DSEG=__LLVM -DSECT=__bitcode -o %t.bitcode.exe
+# RUN: llvm-objdump --offloading %t.data.exe 2>&1 | FileCheck %s --check-prefix=NONE
+# RUN: llvm-objdump --offloading %t.bitcode.exe 2>&1 | FileCheck %s --check-prefix=NONE
+
+# CHECK:      file format mach-o arm64
+# CHECK-EMPTY:
+# CHECK-NEXT: OFFLOADING IMAGE [0]:
+# CHECK-NEXT: kind            <none>
+# CHECK-NEXT: arch            sm_80
+# CHECK-NEXT: triple          nvptx64-nvidia-cuda
+# CHECK-NEXT: producer        openmp
+# CHECK-NEXT: image size      1 bytes
+
+# NONE:     file format mach-o arm64
+# NONE-NOT: {{.}}
+
+--- !mach-o
+FileHeader:
+  magic:           0xFEEDFACF
+  cputype:         0x100000C
+  cpusubtype:      0x0
+  filetype:        [[FILETYPE]]
+  ncmds:           1
+  sizeofcmds:      152
+  flags:           0x0
+  reserved:        0x0
+LoadCommands:
+  - cmd:             LC_SEGMENT_64
+    cmdsize:         152
+    segname:         ''
+    vmaddr:          0
+    vmsize:          168
+    fileoff:         256
+    filesize:        168
+    maxprot:         7
+    initprot:        7
+    nsects:          1
+    flags:           0
+    Sections:
+      - sectname:        [[SECT]]
+        segname:         [[SEG]]
+        addr:            0x0
+        size:            168
+        offset:          0x100
+        align:           3
+        reloff:          0x0
+        nreloc:          0
+        flags:           0x0
+        reserved1:       0x0
+        reserved2:       0x0
+        reserved3:       0x0
+        content:         10FF10AD02000000A80000000000000020000000000000000100000000000000000001000000000048000000000000000200000000000000A00000000000000001000000000000007900000000000000990000000000000005000000000000007E0000000000000085000000000000001300000000000000006172636800747269706C65006E7670747836342D6E76696469612D6375646100736D5F383000007800000000000000
+...
+
+--- !mach-o
+FileHeader:
+  magic:           0xFEEDFACF
+  cputype:         0x100000C
+  cpusubtype:      0x0
+  filetype:        0x6
+  ncmds:           2
+  sizeofcmds:      192
+  flags:           0x0
+  reserved:        0x0
+LoadCommands:
+  - cmd:             LC_ID_DYLIB
+    cmdsize:         40
+    dylib:
+      name:            24
+      timestamp:       0
+      current_version: 0
+      compatibility_version: 0
+    Content:         'libx.dylib'
+    ZeroPadBytes:    6
+  - cmd:             LC_SEGMENT_64
+    cmdsize:         152
+    segname:         ''
+    vmaddr:          0
+    vmsize:          168
+    fileoff:         256
+    filesize:        168
+    maxprot:         7
+    initprot:        7
+    nsects:          1
+    flags:           0
+    Sections:
+      - sectname:        __offloading
+        segname:         __DATA
+        addr:            0x0
+        size:            168
+        offset:          0x100
+        align:           3
+        reloff:          0x0
+        nreloc:          0
+        flags:           0x0
+        reserved1:       0x0
+        reserved2:       0x0
+        reserved3:       0x0
+        content:         10FF10AD02000000A80000000000000020000000000000000100000000000000000001000000000048000000000000000200000000000000A00000000000000001000000000000007900000000000000990000000000000005000000000000007E0000000000000085000000000000001300000000000000006172636800747269706C65006E7670747836342D6E76696469612D6375646100736D5F383000007800000000000000
+...

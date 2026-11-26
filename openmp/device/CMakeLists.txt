@@ -72,6 +72,21 @@ if(TARGET libc)
 endif()
 target_compile_definitions(libompdevice PRIVATE SHARED_SCRATCHPAD_SIZE=512)
 
+# macOS port: on a Mac the CUDA driver is CuMetal, which has no atom.inc, so the
+# NVPTX device runtime builds its atomic increment from a compare-and-swap loop
+# (Synchronization.h). Without it, a reduction over many teams fails there.
+if(CMAKE_HOST_APPLE)
+  set(default_no_atomic_inc ON)
+else()
+  set(default_no_atomic_inc OFF)
+endif()
+option(OPENMP_DEVICE_NO_ATOMIC_INC
+       "Build the NVPTX device runtime without atom.inc (for CuMetal)"
+       ${default_no_atomic_inc})
+if(target_name STREQUAL "nvptx" AND OPENMP_DEVICE_NO_ATOMIC_INC)
+  target_compile_definitions(libompdevice PRIVATE OMPTARGET_DEVICE_NO_ATOMIC_INC)
+endif()
+
 target_include_directories(libompdevice PRIVATE
                            ${CMAKE_CURRENT_SOURCE_DIR}/include
                            ${CMAKE_CURRENT_SOURCE_DIR}/../../libc

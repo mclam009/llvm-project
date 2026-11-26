@@ -19,6 +19,7 @@
 #include "llvm/Object/ELFObjectFile.h"
 #include "llvm/Object/Error.h"
 #include "llvm/Object/IRObjectFile.h"
+#include "llvm/Object/MachO.h"
 #include "llvm/Object/ObjectFile.h"
 #include "llvm/Support/Alignment.h"
 #include "llvm/Support/SourceMgr.h"
@@ -97,9 +98,29 @@ Error extractOffloadFiles(MemoryBufferRef Contents,
 // Extract offloading binaries from an Object file \p Obj.
 Error extractFromObject(const ObjectFile &Obj,
                         SmallVectorImpl<OffloadFile> &Binaries) {
-  assert((Obj.isELF() || Obj.isCOFF()) && "Invalid file type");
+  assert((Obj.isELF() || Obj.isCOFF() || Obj.isMachO()) && "Invalid file type");
 
   for (SectionRef Sec : Obj.sections()) {
+    // Mach-O has neither section types nor dotted names (macOS port): an
+    // object embeds its offload binaries in __LLVM,__offloading, and the
+    // offload wrapper places a linked image in __DATA,__offloading
+    // (__DATA,__offload_rel for a relocatable one), where an executable or a
+    // dylib keeps it.
+    if (Obj.isMachO()) {
+      const auto &MachO = static_cast<const MachOObjectFile &>(Obj);
+      Expected<StringRef> NameOrErr = Sec.getName();
+      if (!NameOrErr)
+        return NameOrErr.takeError();
+      StringRef Segment =
+          MachO.getSectionFinalSegmentName(Sec.getRawDataRefImpl());
+      bool Embedded =
+          Segment == "__LLVM" && NameOrErr->starts_with("__offload");
+      bool Wrapped = Segment == "__DATA" && (*NameOrErr == "__offloading" ||
+                                             *NameOrErr == "__offload_rel");
+      if (!Embedded && !Wrapped)
+        continue;
+    }
+
     // ELF files contain a section with the LLVM_OFFLOADING type.
     if (Obj.isELF() &&
         static_cast<ELFSectionRef>(Sec).getType() != ELF::SHT_LLVM_OFFLOADING)
@@ -149,7 +170,8 @@ Error extractFromBitcode(MemoryBufferRef Buffer,
       continue;
 
     MDString *SectionID = dyn_cast<MDString>(Op->getOperand(1));
-    if (!SectionID || SectionID->getString() != ".llvm.offloading")
+    if (!SectionID || (SectionID->getString() != ".llvm.offloading" &&
+                       SectionID->getString() != "__LLVM,__offloading"))
       continue;
 
     GlobalVariable *GV =
@@ -371,6 +393,9 @@ Error object::extractOffloadBinaries(MemoryBufferRef Buffer,
   case file_magic::elf_relocatable:
   case file_magic::elf_executable:
   case file_magic::elf_shared_object:
+  case file_magic::macho_object:
+  case file_magic::macho_executable:
+  case file_magic::macho_dynamically_linked_shared_lib:
   case file_magic::coff_object: {
     Expected<std::unique_ptr<ObjectFile>> ObjFile =
         ObjectFile::createObjectFile(Buffer, Type);

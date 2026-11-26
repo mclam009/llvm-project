@@ -652,6 +652,52 @@ int targetDataBegin(ident_t *Loc, DeviceTy &Device, int32_t ArgNum,
       UpdateRef =
           (!FromMapper || I != 0); // subsequently update ref count of pointee
     }
+#ifdef __APPLE__
+    // macOS port: CuMetal binds every kernel pointer argument to the Metal
+    // buffer that contains it, but the base pointer of an array section
+    // (map(tofrom: a[START:LENGTH]), indexed with the host indices) lies START
+    // elements below the device copy. Allocate that distance in front of the
+    // section so the base pointer stays inside the allocation (only address
+    // space is spent: the padding is neither copied nor touched). Every new
+    // mapping gets it, not only the arguments of a target region: a section
+    // that 'target data' or 'target enter data' maps keeps its allocation
+    // when a region inside uses it, and the region's base pointer is computed
+    // from that allocation. HstPtrBase is the pointee's base by now for a
+    // PTR_AND_OBJ entry. Reject a new mapping of a section farther than 1 GiB
+    // rather than leaving a biased pointer outside the allocation. A section
+    // of a mapping that is already present (a part of a large array that
+    // 'target enter data' mapped whole) gets no allocation and so no padding:
+    // getTargetPointer reuses the mapping on the condition checked here.
+    if (TgtPadding == 0 && HstPtrBegin > HstPtrBase) {
+      const uintptr_t SectionOffset =
+          (uintptr_t)HstPtrBegin - (uintptr_t)HstPtrBase;
+      if (SectionOffset <= (uintptr_t(1) << 30)) {
+        TgtPadding = (int64_t)SectionOffset;
+      } else {
+        // The test of lookupMapping and getTargetPointer: a present mapping
+        // that contains the section, or one it overlaps if the map is
+        // implicit. It is made here without locking the entries (their host
+        // ranges are constant), since PointerTpr holds the pointer's entry.
+        const uintptr_t Begin = (uintptr_t)HstPtrBegin;
+        const uintptr_t End = Begin + DataSize;
+        auto Upper = HDTTMap->upper_bound(Begin);
+        const HostDataToTargetTy *Prev =
+            Upper != HDTTMap->begin() ? std::prev(Upper)->HDTT : nullptr;
+        const HostDataToTargetTy *Next =
+            Upper != HDTTMap->end() ? Upper->HDTT : nullptr;
+        const bool Present =
+            DataSize == 0 ? (Prev && Begin < Prev->HstPtrEnd) ||
+                                (Next && Begin >= Next->HstPtrBase)
+                          : (Prev && Begin < Prev->HstPtrEnd &&
+                             (End <= Prev->HstPtrEnd || IsImplicit)) ||
+                                (IsImplicit && Next && End > Next->HstPtrBegin);
+        if (!Present) {
+          REPORT() << "array section offset exceeds the 1 GiB padding limit";
+          return OFFLOAD_FAIL;
+        }
+      }
+    }
+#endif
 
     const bool HasFlagTo = ArgTypes[I] & OMP_TGT_MAPTYPE_TO;
     const bool HasFlagAlways = ArgTypes[I] & OMP_TGT_MAPTYPE_ALWAYS;

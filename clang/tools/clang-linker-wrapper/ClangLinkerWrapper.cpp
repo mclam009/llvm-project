@@ -1245,29 +1245,39 @@ findFromSearchPaths(StringRef Name, StringRef Root,
   return std::nullopt;
 }
 
+/// Search each directory for lib<Name> with the suffixes of the host linker, in
+/// its order: an ELF linker takes lib<Name>.so, then lib<Name>.a; the Mach-O
+/// linkers (ld64, lld's Mach-O port) take lib<Name>.tbd, .dylib, .so, then .a.
+/// A suffix of the other format would find a library that the host linker does
+/// not take, and so hide the one that it does.
 std::optional<std::string>
 searchLibraryBaseName(StringRef Name, StringRef Root,
-                      ArrayRef<StringRef> SearchPaths) {
-  for (StringRef Dir : SearchPaths) {
-    if (std::optional<std::string> File =
-            findFile(Dir, Root, "lib" + Name + ".so"))
-      return File;
-    if (std::optional<std::string> File =
-            findFile(Dir, Root, "lib" + Name + ".a"))
-      return File;
-  }
+                      ArrayRef<StringRef> SearchPaths, bool IsMachOHost) {
+  static constexpr StringLiteral ELFSuffixes[] = {".so", ".a"};
+  // macOS port: the suffixes of the Darwin linkers
+  static constexpr StringLiteral MachOSuffixes[] = {".tbd", ".dylib", ".so",
+                                                    ".a"};
+  ArrayRef<StringLiteral> Suffixes =
+      IsMachOHost ? ArrayRef<StringLiteral>(MachOSuffixes)
+                  : ArrayRef<StringLiteral>(ELFSuffixes);
+  for (StringRef Dir : SearchPaths)
+    for (StringRef Suffix : Suffixes)
+      if (std::optional<std::string> File =
+              findFile(Dir, Root, "lib" + Name + Suffix))
+        return File;
   return std::nullopt;
 }
 
 /// Search for static libraries in the linker's library path given input like
 /// `-lfoo` or `-l:libfoo.a`.
 std::optional<std::string> searchLibrary(StringRef Input, StringRef Root,
-                                         ArrayRef<StringRef> SearchPaths) {
+                                         ArrayRef<StringRef> SearchPaths,
+                                         bool IsMachOHost) {
   if (Input.starts_with(":"))
     return findFromSearchPaths(Input.drop_front(), Root, SearchPaths);
   if (Input.ends_with(".lib"))
     return findFromSearchPaths(Input, Root, SearchPaths);
-  return searchLibraryBaseName(Input, Root, SearchPaths);
+  return searchLibraryBaseName(Input, Root, SearchPaths, IsMachOHost);
 }
 
 /// In verbose mode we need to replay the extracted files so the user can
@@ -1340,6 +1350,10 @@ getDeviceInput(const ArgList &Args) {
     return SmallVector<SmallVector<OffloadFile>>();
 
   StringRef Root = Args.getLastArgValue(OPT_sysroot_EQ);
+  const bool IsMachOHost =
+      Triple(Args.getLastArgValue(OPT_host_triple_EQ,
+                                  sys::getDefaultTargetTriple()))
+          .isOSBinFormatMachO();
   SmallVector<StringRef> LibraryPaths;
   for (const opt::Arg *Arg : Args.filtered(OPT_library_path, OPT_libpath))
     LibraryPaths.push_back(Arg->getValue());
@@ -1362,9 +1376,15 @@ getDeviceInput(const ArgList &Args) {
 
     std::optional<std::string> Filename =
         Arg->getOption().matches(OPT_library)
-            ? searchLibrary(Arg->getValue(), Root, LibraryPaths)
+            ? searchLibrary(Arg->getValue(), Root, LibraryPaths, IsMachOHost)
             : std::string(Arg->getValue());
 
+    // macOS port: Darwin links against the SDK's stubs (-lSystem, -lc++), which
+    // the linker finds below -syslibroot, not in the -L directories that this
+    // search knows, and which carry no device code, so a library that is not
+    // found is not an error there
+    if (!Filename && Arg->getOption().matches(OPT_library) && IsMachOHost)
+      continue;
     if (!Filename && Arg->getOption().matches(OPT_library))
       return createStringError("unable to find library -l%s", Arg->getValue());
 
@@ -1377,8 +1397,13 @@ getDeviceInput(const ArgList &Args) {
     if (std::error_code EC = BufferOrErr.getError())
       return createFileError(*Filename, EC);
 
+    // Shared libraries carry no device code to link: an ELF one, a Mach-O one
+    // and a text stub (.tbd) of one.
     MemoryBufferRef Buffer = **BufferOrErr;
-    if (identify_magic(Buffer.getBuffer()) == file_magic::elf_shared_object)
+    file_magic Magic = identify_magic(Buffer.getBuffer());
+    if (Magic == file_magic::elf_shared_object ||
+        Magic == file_magic::macho_dynamically_linked_shared_lib ||
+        Magic == file_magic::tapi_file)
       continue;
 
     SmallVector<OffloadFile> Binaries;
@@ -1531,6 +1556,12 @@ int main(int Argc, char **Argv) {
 
   llvm::Triple Triple(
       Args.getLastArgValue(OPT_host_triple_EQ, sys::getDefaultTargetTriple()));
+  // macOS port: a relocatable link renames the offloading sections of its
+  // output (relocateOffloadSection), which llvm-objcopy cannot do in a Mach-O
+  // file: refuse it before anything is linked.
+  if (Args.hasArg(OPT_relocatable) && Triple.isOSBinFormatMachO())
+    reportError(createStringError(
+        "Relocatable linking is not supported on Mach-O targets"));
   if (Args.hasArg(OPT_o))
     ExecutableName = Args.getLastArgValue(OPT_o, "a.out");
   else if (Args.hasArg(OPT_out))

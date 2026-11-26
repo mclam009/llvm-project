@@ -25,6 +25,7 @@
 #include "OpenMP/OMPT/Callback.h"
 #include "PluginInterface.h"
 #include "Utils/ELF.h"
+#include "Utils/PTX.h"
 
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/BinaryFormat/ELF.h"
@@ -53,6 +54,21 @@ struct CUDAKernelTy;
 struct CUDADeviceTy;
 struct CUDAPluginTy;
 
+#ifdef __APPLE__
+// CuMetal cannot find a kernel whose name starts with "__" (its Metal function
+// is emitted as "cm___..." and the lookup misses it), and every OpenMP kernel
+// is called __omp_offloading_*. The module handed to CuMetal therefore uses
+// _omp_offloading_*, and the names the runtime asks for are mapped the same way
+// (Utils/PTX.h).
+static std::string cuMetalSymbolName(llvm::StringRef Name) {
+  return utils::ptx::renamedSymbol(Name);
+}
+
+static std::string cuMetalImageText(llvm::StringRef Image) {
+  return utils::ptx::renamedSymbols(Image);
+}
+#endif
+
 /// Class implementing the CUDA device images properties.
 struct CUDADeviceImageTy : public DeviceImageTy {
   /// Create the CUDA image with the id and the target image pointer.
@@ -64,7 +80,12 @@ struct CUDADeviceImageTy : public DeviceImageTy {
   Error loadModule() {
     assert(!Module && "Module already loaded");
 
+#ifdef __APPLE__
+    std::string Renamed = cuMetalImageText(getMemoryBuffer().getBuffer());
+    CUresult Res = cuModuleLoadDataEx(&Module, Renamed.c_str(), 0, nullptr, nullptr);
+#else
     CUresult Res = cuModuleLoadDataEx(&Module, getStart(), 0, nullptr, nullptr);
+#endif
     if (auto Err = Plugin::check(Res, "error in cuModuleLoadDataEx: %s"))
       return Err;
 
@@ -105,7 +126,11 @@ struct CUDAKernelTy : public GenericKernelTy {
     CUDADeviceImageTy &CUDAImage = static_cast<CUDADeviceImageTy &>(Image);
 
     // Retrieve the function pointer of the kernel.
+#ifdef __APPLE__
+    Res = cuModuleGetFunction(&Func, CUDAImage.getModule(), cuMetalSymbolName(getName()).c_str());
+#else
     Res = cuModuleGetFunction(&Func, CUDAImage.getModule(), getName());
+#endif
     if (auto Err = Plugin::check(Res, "error in cuModuleGetFunction('%s'): %s",
                                  getName()))
       return Err;
@@ -118,6 +143,13 @@ struct CUDAKernelTy : public GenericKernelTy {
     int MaxThreads;
     Res = cuFuncGetAttribute(&MaxThreads,
                              CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK, Func);
+#ifdef __APPLE__
+    // CuMetal does not report every function attribute: the kernel environment already limits the thread count
+    if (Res != CUDA_SUCCESS) {
+      MaxThreads = 1024;
+      Res = CUDA_SUCCESS;
+    }
+#endif
     if (auto Err = Plugin::check(Res, "error in cuFuncGetAttribute: %s"))
       return Err;
 
@@ -127,6 +159,12 @@ struct CUDAKernelTy : public GenericKernelTy {
     int SharedMemSize;
     Res = cuFuncGetAttribute(&SharedMemSize,
                              CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, Func);
+#ifdef __APPLE__
+    if (Res != CUDA_SUCCESS) {
+      SharedMemSize = 0;
+      Res = CUDA_SUCCESS;
+    }
+#endif
     if (auto Err = Plugin::check(Res, "Error in cuFuncGetAttribute: %s"))
       return Err;
 
@@ -363,8 +401,15 @@ struct CUDADeviceTy : public GenericDeviceTy {
       return Err;
     if (auto Err =
             getDeviceAttr(CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR,
-                          MaxThreadsPerSM))
+                          MaxThreadsPerSM)) {
+#ifdef __APPLE__
+      // CuMetal does not report this attribute: assume one 1024-thread block per multiprocessor
+      consumeError(std::move(Err));
+      MaxThreadsPerSM = 1024;
+#else
       return Err;
+#endif
+    }
     if (auto Err = getDeviceAttr(CU_DEVICE_ATTRIBUTE_WARP_SIZE, WarpSize))
       return Err;
     HardwareParallelism = NumMuliprocessors * (MaxThreadsPerSM / WarpSize);
@@ -1357,7 +1402,10 @@ struct CUDADeviceTy : public GenericDeviceTy {
     return setCtxLimit(CU_LIMIT_MALLOC_HEAP_SIZE, Value);
   }
   Error getDeviceMemorySize(uint64_t &Value) override {
-    CUresult Res = cuDeviceTotalMem(&Value, Device);
+    // macOS: uint64_t is unsigned long long there, not the size_t the driver API takes
+    size_t Size = 0;
+    CUresult Res = cuDeviceTotalMem(&Size, Device);
+    Value = Size;
     return Plugin::check(Res, "error in getDeviceMemorySize %s");
   }
 
@@ -1367,7 +1415,9 @@ struct CUDADeviceTy : public GenericDeviceTy {
     return Plugin::check(Res, "error in cuCtxSetLimit: %s");
   }
   Error getCtxLimit(CUlimit Kind, uint64_t &Value) {
-    CUresult Res = cuCtxGetLimit(&Value, Kind);
+    size_t Size = 0;
+    CUresult Res = cuCtxGetLimit(&Size, Kind);
+    Value = Size;
     return Plugin::check(Res, "error in cuCtxGetLimit: %s");
   }
 
@@ -1408,27 +1458,44 @@ private:
     // automatically so we must create it ourselves. The backend will emit
     // several globals that contain function pointers we can call. These are
     // prefixed with a known name due to Nvidia's lack of section support.
-    auto ELFObjOrErr = Handler.getELFObjectFile(Image);
-    if (!ELFObjOrErr)
-      return ELFObjOrErr.takeError();
-
-    // Search for all symbols that contain a constructor or destructor.
-    SmallVector<std::pair<StringRef, uint16_t>> Funcs;
-    for (ELFSymbolRef Sym : (*ELFObjOrErr)->symbols()) {
-      auto NameOrErr = Sym.getName();
-      if (!NameOrErr)
-        return NameOrErr.takeError();
-
-      if (!NameOrErr->starts_with(IsCtor ? "__init_array_object_"
-                                         : "__fini_array_object_"))
-        continue;
-
+    const StringRef Prefix =
+        IsCtor ? "__init_array_object_" : "__fini_array_object_";
+    SmallVector<std::pair<std::string, uint16_t>> Funcs;
+    auto AddFunc = [&](StringRef Name) -> Error {
       uint16_t Priority;
-      if (NameOrErr->rsplit('_').second.getAsInteger(10, Priority))
+      if (Name.rsplit('_').second.getAsInteger(10, Priority))
         return Plugin::error(ErrorCode::INVALID_BINARY,
                              "invalid priority for constructor or destructor");
 
-      Funcs.emplace_back(*NameOrErr, Priority);
+      Funcs.emplace_back(Name.str(), Priority);
+      return Plugin::success();
+    };
+
+    // Search for all symbols that contain a constructor or destructor. A PTX
+    // image (the macOS port's, which CuMetal runs) is text with no symbol
+    // table: the globals are its variables.
+    StringRef ImageBuffer = Image.getMemoryBuffer().getBuffer();
+    if (utils::ptx::isPTX(ImageBuffer)) {
+      for (const std::string &Name :
+           utils::ptx::getVariableNames(ImageBuffer, Prefix))
+        if (auto Err = AddFunc(Name))
+          return Err;
+    } else {
+      auto ELFObjOrErr = Handler.getELFObjectFile(Image);
+      if (!ELFObjOrErr)
+        return ELFObjOrErr.takeError();
+
+      for (ELFSymbolRef Sym : (*ELFObjOrErr)->symbols()) {
+        auto NameOrErr = Sym.getName();
+        if (!NameOrErr)
+          return NameOrErr.takeError();
+
+        if (!NameOrErr->starts_with(Prefix))
+          continue;
+
+        if (auto Err = AddFunc(*NameOrErr))
+          return Err;
+      }
     }
 
     // Sort the created array to be in priority order.
@@ -1451,8 +1518,8 @@ private:
 
     SmallVector<void *> FunctionPtrs(Funcs.size());
     std::size_t Idx = 0;
-    for (auto [Name, Priority] : Funcs) {
-      GlobalTy FunctionAddr(Name.str(), sizeof(void *), &FunctionPtrs[Idx++]);
+    for (const auto &[Name, Priority] : Funcs) {
+      GlobalTy FunctionAddr(Name, sizeof(void *), &FunctionPtrs[Idx++]);
       if (auto Err = Handler.readGlobalFromDevice(*this, Image, FunctionAddr))
         return Err;
     }
@@ -1565,6 +1632,12 @@ Error CUDAKernelTy::launchImpl(GenericDeviceTy &GenericDevice,
                                  DynBlockMemSize, Stream,
                                  &CoopAttr,       1};
 
+#ifdef __APPLE__
+  // CuMetal's cuLaunchKernelEx rejects every launch attribute except IGNORE, even a cooperative flag of 0
+  if (!KernelArgs.Flags.Cooperative)
+    LaunchConfig.numAttrs = 0;
+#endif
+
   CUresult Res = cuLaunchKernelEx(&LaunchConfig, Func, LaunchParams.Args,
                                   /*extra=*/nullptr);
 
@@ -1638,7 +1711,12 @@ public:
                                     GlobalTy &DeviceGlobal) override {
     CUDADeviceImageTy &CUDAImage = static_cast<CUDADeviceImageTy &>(Image);
 
+#ifdef __APPLE__
+    std::string MappedName = cuMetalSymbolName(DeviceGlobal.getName());
+    const char *GlobalName = MappedName.c_str();
+#else
     const char *GlobalName = DeviceGlobal.getName().data();
+#endif
 
     size_t CUSize;
     CUdeviceptr CUPtr;
@@ -1740,6 +1818,61 @@ struct CUDAPluginTy final : public GenericPluginTy {
   }
 
   const char *getName() const override { return GETNAME(TARGET_NAME); }
+
+  /// `#pragma omp interop use(obj)` waits for the interop object's stream. The base class reports these barriers as
+  /// unsupported, which made every `use` on a CUDA device fatal ("sync_barrier not supported").
+  Error syncBarrierImpl(omp_interop_val_t *Interop) override {
+    if (!Interop || !Interop->async_info || !Interop->async_info->Queue)
+      return Plugin::success();
+    // The stream belongs to the context of the device that made the object,
+    // which need not be current on this thread: 'interop use' and 'interop
+    // destroy' can run on any thread, not only the one that ran 'init'.
+    if (auto Err =
+            getDevice(static_cast<int32_t>(Interop->device_id)).setContext())
+      return Err;
+    CUresult Res = cuStreamSynchronize(reinterpret_cast<CUstream>(Interop->async_info->Queue));
+    return Plugin::check(Res, "error in cuStreamSynchronize: %s");
+  }
+
+  /// A CUDA stream executes in order, so queuing a barrier behind the work already in it adds nothing.
+  Error asyncBarrierImpl(omp_interop_val_t *Interop) override { return Plugin::success(); }
+
+  /// PTX text image (macOS/CuMetal port, see Utils/PTX.h): accepted when it is
+  /// PTX at all, and for a device when the device runs code for the image's
+  /// `.target` (utils::ptx::isCompatible: the same or a later compute
+  /// capability for a generic target, the same one for sm_XXa, the same or a
+  /// later one of the same major version for sm_XXf, sm_101 being a family of
+  /// its own).
+  Expected<bool> isImageCompatible(StringRef Image) const override {
+    return utils::ptx::isPTX(Image);
+  }
+
+  Expected<bool> isImageCompatible(uint32_t DeviceId, StringRef Image) const override {
+    if (!utils::ptx::isPTX(Image))
+      return false;
+    std::optional<utils::ptx::Target> ImageTarget =
+        utils::ptx::getTarget(Image);
+    if (!ImageTarget)
+      return false;
+
+    CUdevice Device;
+    CUresult Res = cuDeviceGet(&Device, DeviceId);
+    if (auto Err = Plugin::check(Res, "error in cuDeviceGet: %s"))
+      return std::move(Err);
+
+    int32_t Major, Minor;
+    Res = cuDeviceGetAttribute(&Major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, Device);
+    if (auto Err = Plugin::check(Res, "error in cuDeviceGetAttribute: %s"))
+      return std::move(Err);
+    Res = cuDeviceGetAttribute(&Minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, Device);
+    if (auto Err = Plugin::check(Res, "error in cuDeviceGetAttribute: %s"))
+      return std::move(Err);
+
+    if (Major < 0 || Minor < 0)
+      return false;
+    return utils::ptx::isCompatible(*ImageTarget, static_cast<unsigned>(Major),
+                                    static_cast<unsigned>(Minor));
+  }
 
   /// Check whether the image is compatible with a CUDA device.
   Expected<bool> isELFCompatible(uint32_t DeviceId,
