@@ -23,6 +23,7 @@ static_library("Driver") {
     "//clang/lib/ScalableStaticAnalysis/SourceTransformation",
     "//llvm/include/llvm/Config:llvm-config",
     "//llvm/lib/BinaryFormat",
+    "//llvm/lib/Frontend/OpenMP",
     "//llvm/lib/Option",
     "//llvm/lib/Support",
     "//llvm/lib/TargetParser",

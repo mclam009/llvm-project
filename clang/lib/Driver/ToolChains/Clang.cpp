@@ -41,6 +41,7 @@
 #include "llvm/BinaryFormat/Magic.h"
 #include "llvm/Config/llvm-config.h"
 #include "llvm/Frontend/Debug/Options.h"
+#include "llvm/Frontend/OpenMP/OMP.h"
 #include "llvm/Object/ObjectFile.h"
 #include "llvm/Option/ArgList.h"
 #include "llvm/ProfileData/InstrProfReader.h"
@@ -5136,6 +5137,26 @@ static void ProcessVSRuntimeLibrary(const ToolChain &TC, const ArgList &Args,
     CmdArgs.push_back("--dependent-lib=softintrin");
 }
 
+/// Diagnose an -fopenmp-version that is not one of the OpenMP versions that
+/// clang knows. The frontend would apply the rules of whatever number it is
+/// given while _OPENMP fell back to the default version, so such a program
+/// would be compiled for no version of the specification.
+static void checkOpenMPVersion(const Driver &D, const ArgList &Args) {
+  const Arg *A = Args.getLastArg(options::OPT_fopenmp_version_EQ);
+  if (!A)
+    return;
+  ArrayRef<unsigned> Versions = llvm::omp::getOpenMPVersions();
+  unsigned Version = 0;
+  if (!StringRef(A->getValue()).getAsInteger(10, Version) &&
+      llvm::is_contained(Versions, Version))
+    return;
+  std::string Expected;
+  llvm::raw_string_ostream OS(Expected);
+  llvm::interleaveComma(Versions, OS);
+  D.Diag(diag::err_drv_invalid_value_with_suggestion)
+      << A->getAsString(Args) << A->getValue() << Expected;
+}
+
 void Clang::ConstructJob(Compilation &C, const JobAction &JA,
                          const InputInfo &Output, const InputInfoList &Inputs,
                          const ArgList &Args, const char *LinkingOutput) const {
@@ -7045,6 +7066,20 @@ void Clang::ConstructJob(Compilation &C, const JobAction &JA,
 
   Args.AddLastArg(CmdArgs, options::OPT_fdiagnostics_show_template_tree);
   Args.AddLastArg(CmdArgs, options::OPT_fno_elide_type);
+
+  // An unknown -fopenmp-version is diagnosed once for the compilation, in its
+  // first clang job: there is one for each input and each offload device, and
+  // with --offload-device-only none is a host job. The arguments of the
+  // compilation decide, as the device's may differ.
+  const ArgList &CompilationArgs = C.getArgs();
+  if ((CompilationArgs.hasFlag(options::OPT_fopenmp, options::OPT_fopenmp_EQ,
+                               options::OPT_fno_openmp, false) ||
+       CompilationArgs.hasFlag(options::OPT_fopenmp_simd,
+                               options::OPT_fno_openmp_simd, false)) &&
+      llvm::none_of(C.getJobs(), [&](const Command &Job) {
+        return StringRef(Job.getCreator().getName()) == getName();
+      }))
+    checkOpenMPVersion(D, CompilationArgs);
 
   // Forward flags for OpenMP. We don't do this if the current action is an
   // device offloading action other than OpenMP.

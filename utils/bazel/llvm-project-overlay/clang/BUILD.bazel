@@ -1694,6 +1694,7 @@ cc_library(
         ":static_analyzer_checkers_gen",
         "//llvm:BinaryFormat",
         "//llvm:FrontendDebug",
+        "//llvm:FrontendOpenMP",
         "//llvm:Instrumentation",
         "//llvm:MC",
         "//llvm:Object",
