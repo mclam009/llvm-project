@@ -2959,4 +2959,24 @@ bool __kmp_detect_tmp() {
   }
 }
 
+#if KMP_OS_DARWIN && ENABLE_LIBOMPTARGET
+// Finds libomptarget's definition of name, if libomptarget is loaded: its image
+// through a symbol that only libomptarget defines, then name in that image (a
+// search through the handle also covers the libraries it links, libomp too).
+void *__kmp_lookup_libomptarget_symbol(const char *name) {
+  Dl_info target, found;
+  void *anchor = dlsym(RTLD_DEFAULT, "__tgt_register_lib");
+  if (!anchor || !dladdr(anchor, &target))
+    return nullptr;
+  void *handle = dlopen(target.dli_fname, RTLD_LAZY | RTLD_NOLOAD);
+  if (!handle)
+    return nullptr;
+  void *symbol = dlsym(handle, name);
+  dlclose(handle); // libomptarget stays loaded: whoever loaded it holds it
+  if (!symbol || !dladdr(symbol, &found) || found.dli_fbase != target.dli_fbase)
+    return nullptr;
+  return symbol;
+}
+#endif
+
 // end of file //

@@ -1300,6 +1300,12 @@ extern void *__kmp_lookup_symbol(const char *name, bool next = false);
 #elif KMP_OS_WASI || KMP_OS_EMSCRIPTEN
 #define KMP_DLSYM(name) nullptr
 #define KMP_DLSYM_NEXT(name) nullptr
+#elif KMP_OS_DARWIN && ENABLE_LIBOMPTARGET
+// Under the two-level namespace RTLD_NEXT searches only the libraries that
+// libomp links, and RTLD_DEFAULT finds libomp's own definition first.
+extern void *__kmp_lookup_libomptarget_symbol(const char *name);
+#define KMP_DLSYM(name) dlsym(RTLD_DEFAULT, name)
+#define KMP_DLSYM_NEXT(name) __kmp_lookup_libomptarget_symbol(name)
 #else
 #define KMP_DLSYM(name) dlsym(RTLD_DEFAULT, name)
 #define KMP_DLSYM_NEXT(name) dlsym(RTLD_NEXT, name)
