@@ -6277,6 +6277,107 @@ static bool teamsLoopCanBeParallelFor(Stmt *AStmt, Sema &SemaRef) {
   return Checker.teamsLoopCanBeParallelFor();
 }
 
+/// If list items \p A and \p B may refer to different members of one
+/// structure, the member expression of \p B for its member. They may unless
+/// their bases differ, or subscripts that are constants differ, before their
+/// members do.
+static const MemberExpr *getOtherMemberOfStructure(
+    const ASTContext &Context,
+    OMPClauseMappableExprCommon::MappableExprComponentListRef A,
+    OMPClauseMappableExprCommon::MappableExprComponentListRef B) {
+  // The components go from the whole expression to the base.
+  for (auto AI = A.rbegin(), BI = B.rbegin(); AI != A.rend() && BI != B.rend();
+       ++AI, ++BI) {
+    const Expr *AE = AI->getAssociatedExpression();
+    const Expr *BE = BI->getAssociatedExpression();
+    if (AI->getAssociatedDeclaration() != BI->getAssociatedDeclaration()) {
+      // Two members of one structure, or two bases.
+      if (isa<MemberExpr>(AE) && isa<MemberExpr>(BE))
+        return cast<MemberExpr>(BE);
+      return nullptr;
+    }
+    if (AE->getStmtClass() != BE->getStmtClass())
+      return nullptr;
+    if (const auto *AS = dyn_cast<ArraySubscriptExpr>(AE)) {
+      const Expr *AIdx = AS->getIdx();
+      const Expr *BIdx = cast<ArraySubscriptExpr>(BE)->getIdx();
+      Expr::EvalResult AV, BV;
+      if (!AIdx->isValueDependent() && !BIdx->isValueDependent() &&
+          AIdx->EvaluateAsInt(AV, Context) &&
+          BIdx->EvaluateAsInt(BV, Context) &&
+          !llvm::APSInt::isSameValue(AV.Val.getInt(), BV.Val.getInt()))
+        return nullptr;
+    }
+  }
+  // One list item is part of the other.
+  return nullptr;
+}
+
+/// Warn when members of one structure are in more than one map clause of a
+/// construct of kind \p Kind that maps them to a device, and one of those
+/// clauses has an iterator modifier. The code generator maps the list items of
+/// each iteration of such a clause together, but apart from those of the other
+/// clauses, as their number is known only at run time: each clause then maps
+/// the structure into a block of device memory of its own, and the structure,
+/// or the pointer to it, is in one of them. -fopenmp-simd maps nothing.
+static void
+checkMapIteratorStructureMembers(Sema &SemaRef, OpenMPDirectiveKind Kind,
+                                 ArrayRef<const OMPClause *> Clauses) {
+  if (SemaRef.getLangOpts().OpenMPSimd ||
+      (!isOpenMPTargetExecutionDirective(Kind) && Kind != OMPD_target_data &&
+       Kind != OMPD_target_enter_data))
+    return;
+  struct ListItem {
+    OMPClauseMappableExprCommon::MappableExprComponentListRef Components;
+    unsigned Clause;
+    bool HasIterator;
+  };
+  SmallVector<ListItem, 8> Items;
+  bool AnyIterator = false;
+  unsigned ClauseIndex = 0;
+  for (const OMPClause *C : Clauses) {
+    const auto *MC = dyn_cast<OMPMapClause>(C);
+    if (!MC)
+      continue;
+    bool HasIterator = llvm::is_contained(MC->getMapTypeModifiers(),
+                                          OMPC_MAP_MODIFIER_iterator);
+    AnyIterator |= HasIterator;
+    for (const auto L : MC->component_lists())
+      if (!std::get<1>(L).empty())
+        Items.push_back({std::get<1>(L), ClauseIndex, HasIterator});
+    ++ClauseIndex;
+  }
+  if (!AnyIterator)
+    return;
+  // Once for each list item with an iterator modifier, at the first other
+  // list item that it is found to share a structure with: a list item of a
+  // clause without the modifier, or one of an earlier clause with it.
+  for (unsigned J = 0, E = Items.size(); J != E; ++J) {
+    if (!Items[J].HasIterator)
+      continue;
+    for (unsigned I = 0; I != E; ++I) {
+      if (Items[I].Clause == Items[J].Clause ||
+          (Items[I].HasIterator && Items[I].Clause > Items[J].Clause))
+        continue;
+      const MemberExpr *ME = getOtherMemberOfStructure(
+          SemaRef.getASTContext(), Items[I].Components, Items[J].Components);
+      if (!ME)
+        continue;
+      std::string Base;
+      llvm::raw_string_ostream OS(Base);
+      ME->getBase()->IgnoreParenImpCasts()->printPretty(
+          OS, nullptr, SemaRef.getPrintingPolicy());
+      const Expr *WE = Items[J].Components.front().getAssociatedExpression();
+      const Expr *OE = Items[I].Components.front().getAssociatedExpression();
+      SemaRef.Diag(WE->getExprLoc(), diag::warn_omp_map_iterator_struct_members)
+          << Base << ME->isArrow() << WE->getSourceRange();
+      SemaRef.Diag(OE->getExprLoc(), diag::note_omp_map_iterator_struct_member)
+          << OE->getSourceRange();
+      break;
+    }
+  }
+}
+
 StmtResult SemaOpenMP::ActOnOpenMPExecutableDirective(
     OpenMPDirectiveKind Kind, const DeclarationNameInfo &DirName,
     OpenMPDirectiveKind CancelRegion, ArrayRef<OMPClause *> Clauses,
@@ -6993,6 +7094,10 @@ StmtResult SemaOpenMP::ActOnOpenMPExecutableDirective(
 
   if (ErrorFound)
     return StmtError();
+
+  // In a template, the instantiations are checked.
+  if (!SemaRef.CurContext->isDependentContext())
+    checkMapIteratorStructureMembers(SemaRef, Kind, ClausesWithImplicit);
 
   if (!SemaRef.CurContext->isDependentContext() &&
       isOpenMPTargetExecutionDirective(Kind) &&

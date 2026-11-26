@@ -12628,6 +12628,13 @@ def err_omp_linear_distribute_var_non_loop_iteration : Error<
 def warn_omp_non_trivial_type_mapped : Warning<
   "type %0 is not trivially copyable and not guaranteed to be mapped correctly">,
   InGroup<OpenMPMapping>;
+def warn_omp_map_iterator_struct_members : Warning<
+  "members of the structure %select{'%0'|that '%0' points to}1 are mapped "
+  "separately by different map clauses, at least one with an iterator "
+  "modifier; the structure may not see all of them on the device">,
+  InGroup<OpenMPMapping>;
+def note_omp_map_iterator_struct_member : Note<
+  "other member of the structure mapped here">;
 def err_omp_requires_clause_redeclaration : Error <
   "only one %0 clause can appear on a requires directive in a single translation unit">;
 def note_omp_requires_previous_clause : Note <

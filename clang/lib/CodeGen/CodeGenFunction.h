@@ -3920,6 +3920,10 @@ public:
     Address SizesArray = Address::invalid();
     Address MappersArray = Address::invalid();
     unsigned NumberOfTargetItems = 0;
+    /// The indices of the base pointers that point to heap memory that the
+    /// target task owns, which frees it when the runtime destroys the task:
+    /// the record buffers of list items with an iterator modifier.
+    SmallVector<unsigned, 1> OwnedBasePointers;
     explicit OMPTargetDataInfo() = default;
     OMPTargetDataInfo(Address BasePointersArray, Address PointersArray,
                       Address SizesArray, Address MappersArray,

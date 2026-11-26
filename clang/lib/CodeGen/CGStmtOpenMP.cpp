@@ -5667,6 +5667,13 @@ void CodeGenFunction::EmitOMPTargetTaskBasedDirective(
         /*IndexTypeQuals=*/0);
     BPVD = createImplicitFirstprivateForType(
         getContext(), Data, BaseAndPointerAndMapperType, CD, S.getBeginLoc());
+    // The task owns the heap buffers that some of its base pointers point to,
+    // and its destructors free them: the runtime discards a task of a
+    // cancelled taskgroup or parallel region without running it.
+    if (!InputInfo.OwnedBasePointers.empty()) {
+      Data.OwnedPointersArray = BPVD;
+      Data.OwnedPointers = InputInfo.OwnedBasePointers;
+    }
     PVD = createImplicitFirstprivateForType(
         getContext(), Data, BaseAndPointerAndMapperType, CD, S.getBeginLoc());
     QualType SizesType = getContext().getConstantArrayType(

@@ -123,6 +123,14 @@ struct OMPTaskDataTy final {
   bool IsWorksharingReduction = false;
   bool HasNowaitClause = false;
   bool HasModifier = false;
+  /// An implicit firstprivate array of pointers of the task, and the indices
+  /// of its elements that point to heap memory that the task owns: the
+  /// task's destructors function frees them, which the runtime calls also for
+  /// a task that it discards without running it (in a cancelled taskgroup or
+  /// parallel region). The record buffers of the list items with an iterator
+  /// modifier of a target task (EmitOMPTargetTaskBasedDirective).
+  const VarDecl *OwnedPointersArray = nullptr;
+  SmallVector<unsigned, 1> OwnedPointers;
 };
 
 /// Class intended to support codegen of all kind of the reduction clauses.
