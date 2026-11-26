@@ -50,6 +50,16 @@ using namespace llvm::omp::target::debug;
 // If DeviceID == OFFLOAD_DEVICE_DEFAULT, set DeviceID to the default device.
 // This step might be skipped if offload is disabled.
 bool checkDevice(int64_t &DeviceID, ident_t *Loc) {
+  // No plugin manager: the program has registered no offload image (an object
+  // compiled for offloading but linked without its device image), or the
+  // runtime has shut down, so there are no devices. OffloadPolicy::get() would
+  // need the plugin manager; with no devices its default disables offloading.
+  if (!PM) {
+    ODBG(ODT_Device) << "No offload image is registered: no devices";
+    handleTargetOutcome(false, Loc);
+    return true;
+  }
+
   if (OffloadPolicy::get(*PM).Kind == OffloadPolicy::DISABLED) {
     ODBG(ODT_Device) << "Offload is disabled";
     return true;
@@ -118,7 +128,6 @@ targetData(ident_t *Loc, int64_t DeviceId, int32_t ArgNum, void **ArgsBase,
            map_var_info_t *ArgNames, void **ArgMappers,
            TargetDataFuncPtrTy TargetDataFunction, const char *RegionTypeMsg,
            const char *RegionName) {
-  assert(PM && "Runtime not initialized");
   static_assert(std::is_convertible_v<TargetAsyncInfoTy &, AsyncInfoTy &>,
                 "TargetAsyncInfoTy must be convertible to AsyncInfoTy.");
 
@@ -371,7 +380,6 @@ template <typename TargetAsyncInfoTy>
 static inline int targetKernel(ident_t *Loc, int64_t DeviceId, int32_t NumTeams,
                                int32_t ThreadLimit, void *HostPtr,
                                KernelArgsTy *KernelArgs) {
-  assert(PM && "Runtime not initialized");
   static_assert(std::is_convertible_v<TargetAsyncInfoTy &, AsyncInfoTy &>,
                 "Target AsyncInfoTy must be convertible to AsyncInfoTy.");
   ODBG(ODT_Interface) << "Entering target region for device " << DeviceId
@@ -529,7 +537,6 @@ EXTERN int __tgt_target_kernel_replay(
     void **TgtArgs, ptrdiff_t *TgtOffsets, int32_t NumArgs, int32_t NumTeams,
     int32_t ThreadLimit, uint32_t SharedMemorySize, uint64_t LoopTripCount,
     KernelReplayOutcomeTy *ReplayOutcome) {
-  assert(PM && "Runtime not initialized");
   OMPT_IF_BUILT(ReturnAddressSetterRAII RA(__builtin_return_address(0)));
   if (checkDevice(DeviceId, Loc)) {
     ODBG(ODT_Interface) << "Not offloading to device " << DeviceId;

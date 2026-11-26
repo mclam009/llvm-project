@@ -132,7 +132,31 @@ static uint64_t getPartialStructRequiredAlignment(void *HstPtrBase) {
   return MaxAlignment < BaseAlignment ? MaxAlignment : BaseAlignment;
 }
 
+/// Report a target construct that failed while offloading is mandatory, with
+/// its location, and stop.
+static void reportMandatoryOffloadFailure(ident_t *Loc) {
+  SourceInfo Info(Loc);
+  if (Info.isAvailible())
+    fprintf(stderr, "%s:%d:%d: ", Info.getFilename(), Info.getLine(),
+            Info.getColumn());
+  else
+    FAILURE_MESSAGE("Source location information not present. Compile with "
+                    "-g or -gline-tables-only.\n");
+  FATAL_MESSAGE0(1,
+                 "failure of target construct while offloading is mandatory");
+}
+
 void handleTargetOutcome(bool Success, ident_t *Loc) {
+  // No plugin manager, as checkDevice() reports: there are no devices, and no
+  // mapping tables to dump. The default policy disables offloading then.
+  if (!PM) {
+    if (!Success && OffloadPolicy::isOffloadMandatory()) {
+      FAILURE_MESSAGE("The program has registered no offload image.\n");
+      reportMandatoryOffloadFailure(Loc);
+    }
+    return;
+  }
+
   switch (OffloadPolicy::get(*PM).Kind) {
   case OffloadPolicy::DISABLED:
     if (Success) {
@@ -175,15 +199,7 @@ void handleTargetOutcome(bool Success, ident_t *Loc) {
                 llvm::join(Archs, ",").c_str());
       }
 
-      SourceInfo Info(Loc);
-      if (Info.isAvailible())
-        fprintf(stderr, "%s:%d:%d: ", Info.getFilename(), Info.getLine(),
-                Info.getColumn());
-      else
-        FAILURE_MESSAGE("Source location information not present. Compile with "
-                        "-g or -gline-tables-only.\n");
-      FATAL_MESSAGE0(
-          1, "failure of target construct while offloading is mandatory");
+      reportMandatoryOffloadFailure(Loc);
     } else {
       if (getInfoLevel() & OMP_INFOTYPE_DUMP_TABLE) {
         auto ExclusiveDevicesAccessor = PM->getExclusiveDevicesAccessor();
@@ -217,7 +233,7 @@ void *targetAllocExplicit(size_t Size, int DeviceNum, int Kind,
     return Rc;
   }
 
-  auto DeviceOrErr = PM->getDevice(DeviceNum);
+  auto DeviceOrErr = getDeviceOrError(DeviceNum);
   if (!DeviceOrErr)
     FATAL_MESSAGE(DeviceNum, "%s", toString(DeviceOrErr.takeError()).c_str());
 
@@ -242,7 +258,7 @@ void targetFreeExplicit(void *DevicePtr, int DeviceNum, int Kind,
     return;
   }
 
-  auto DeviceOrErr = PM->getDevice(DeviceNum);
+  auto DeviceOrErr = getDeviceOrError(DeviceNum);
   if (!DeviceOrErr)
     FATAL_MESSAGE(DeviceNum, "%s", toString(DeviceOrErr.takeError()).c_str());
 
@@ -266,7 +282,7 @@ void *targetLockExplicit(void *HostPtr, size_t Size, int DeviceNum,
 
   void *RC = NULL;
 
-  auto DeviceOrErr = PM->getDevice(DeviceNum);
+  auto DeviceOrErr = getDeviceOrError(DeviceNum);
   if (!DeviceOrErr)
     FATAL_MESSAGE(DeviceNum, "%s", toString(DeviceOrErr.takeError()).c_str());
 
@@ -284,7 +300,7 @@ void targetUnlockExplicit(void *HostPtr, int DeviceNum, const char *Name) {
   ODBG(ODT_Interface) << "Call to " << Name << " for device " << DeviceNum
                       << " unlocking";
 
-  auto DeviceOrErr = PM->getDevice(DeviceNum);
+  auto DeviceOrErr = getDeviceOrError(DeviceNum);
   if (!DeviceOrErr)
     FATAL_MESSAGE(DeviceNum, "%s", toString(DeviceOrErr.takeError()).c_str());
 

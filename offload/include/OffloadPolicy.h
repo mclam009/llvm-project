@@ -55,6 +55,13 @@ public:
                __kmpc_get_target_offload()) == tgt_disabled;
   }
 
+  /// Whether OMP_TARGET_OFFLOAD is MANDATORY. Unlike get(), this needs no
+  /// plugin manager.
+  static bool isOffloadMandatory() {
+    return static_cast<kmp_target_offload_kind_t>(
+               __kmpc_get_target_offload()) == tgt_mandatory;
+  }
+
   static const OffloadPolicy &get(PluginManager &PM) {
     static OffloadPolicy OP(PM);
     return OP;
