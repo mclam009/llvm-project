@@ -1,0 +1,27 @@
+# RUN: split-file %s %t
+# RUN: yaml2obj --docnum=1 %S/no-symbols-warning.test -o %t/empty.o
+# RUN: cmake -DLLVM_SRC="%llvm_src_root" -P "%t/archive.cmake"
+
+#--- archive.cmake
+cmake_minimum_required(VERSION 3.20)
+# LIBTOOL: llvm-libtool-darwin, or Apple's libtool (cmake-empty-member-apple.test)
+if(NOT LIBTOOL)
+  set(LIBTOOL llvm-libtool-darwin)
+endif()
+find_program(CMAKE_LIBTOOL NAMES "${LIBTOOL}" REQUIRED)
+
+# Apple's libtool has no -warnings_as_errors: any diagnostic fails the check.
+function(check_module module)
+  include("${module}")
+  execute_process(COMMAND "${CMAKE_LIBTOOL}" -static ${LIBTOOL_NO_WARNING_FLAG}
+    -o "${CMAKE_CURRENT_LIST_DIR}/empty.a" "${CMAKE_CURRENT_LIST_DIR}/empty.o"
+    RESULT_VARIABLE result ERROR_VARIABLE diagnostics)
+  if(NOT result EQUAL 0 OR NOT diagnostics STREQUAL "")
+    message(FATAL_ERROR "${module}, ${CMAKE_LIBTOOL} (${result}): ${diagnostics}")
+  endif()
+endfunction()
+
+check_module("${LLVM_SRC}/cmake/modules/UseLibtool.cmake")
+if(EXISTS "${LLVM_SRC}/../compiler-rt/cmake/Modules/UseLibtool.cmake")
+  check_module("${LLVM_SRC}/../compiler-rt/cmake/Modules/UseLibtool.cmake")
+endif()

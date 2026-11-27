@@ -1,0 +1,8 @@
+# The modules of cmake-empty-member.test with Apple's libtool, which they find
+# through xcrun on macOS. Its -V prints no cctools-N version (but, for example,
+# "Apple Inc. version cctools_ld-27200"), and it warns about a member without
+# symbols unless the module passes -no_warning_for_no_symbols.
+# REQUIRES: apple-libtool
+# RUN: split-file %S/cmake-empty-member.test %t
+# RUN: yaml2obj --docnum=1 %S/no-symbols-warning.test -o %t/empty.o
+# RUN: cmake -DLLVM_SRC="%llvm_src_root" -DLIBTOOL="%apple_libtool" -P "%t/archive.cmake"

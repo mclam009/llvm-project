@@ -810,6 +810,19 @@ if "darwin" == sys.platform:
         if "hw.optional.fma: 1" in result:
             config.available_features.add("fma3")
 
+    # Apple's libtool (cctools), which UseLibtool.cmake finds through xcrun.
+    try:
+        apple_libtool = subprocess.check_output(
+            ["xcrun", "--find", "libtool"],
+            stderr=subprocess.DEVNULL,
+            universal_newlines=True,
+        ).strip()
+    except (OSError, subprocess.CalledProcessError):
+        apple_libtool = ""
+    if apple_libtool and os.access(apple_libtool, os.X_OK):
+        config.available_features.add("apple-libtool")
+        config.substitutions.append(("%apple_libtool", apple_libtool))
+
 if not hasattr(sys, "getwindowsversion") or sys.getwindowsversion().build >= 17063:
     config.available_features.add("unix-sockets")
 
