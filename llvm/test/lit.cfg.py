@@ -719,6 +719,25 @@ if have_ld64_plugin_support():
     config.available_features.add("ld64_plugin")
 
 
+def cmake_version():
+    """The (major, minor) version of the cmake that the tests run, or None."""
+    cmake = lit.util.which("cmake", config.environment.get("PATH"))
+    if not cmake:
+        return None
+    try:
+        out = subprocess.check_output([cmake, "--version"], universal_newlines=True)
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    match = re.match(r"cmake version (\d+)\.(\d+)", out)
+    return (int(match.group(1)), int(match.group(2))) if match else None
+
+
+# CMake 4.4 deprecated --no-warn-unused-cli and added policy CMP0219, so a test
+# of how the CMake modules handle either can fail without its fix only there.
+if (cmake_version() or (0, 0)) >= (4, 4):
+    config.available_features.add("cmake-4.4-or-later")
+
+
 def host_unwind_supports_jit():
     # Do we expect the host machine to support JIT registration of clang's
     # default unwind info format for the host (e.g. eh-frames, compact-unwind,
