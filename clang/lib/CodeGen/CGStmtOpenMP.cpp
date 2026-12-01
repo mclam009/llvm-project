@@ -4065,6 +4065,33 @@ emitDispatchForLoopBounds(CodeGenFunction &CGF, const OMPExecutableDirective &S,
   return {LBVal, UBVal};
 }
 
+/// Emits the number of iterations of a loop directive with inscan reductions,
+/// which sizes the scan buffers and bounds the loop that combines them, in the
+/// scope of the loop's pre-initializations. It is 0 when the precondition of
+/// the loop fails: the expression for the count does not count anything then.
+/// For 'for (long i = 0; i < n; ++i)' it is n, negative for n < 0, and for an
+/// unsigned iteration variable it wraps around, so the buffers and the combine
+/// loop would be as large as the widened value.
+static llvm::Value *emitScanNumIterations(CodeGenFunction &CGF,
+                                          const OMPLoopDirective &S) {
+  llvm::Value *NumIterations = CGF.EmitScalarExpr(S.getNumIterations());
+  llvm::Value *Zero = llvm::Constant::getNullValue(NumIterations->getType());
+  bool CondConstant;
+  if (CGF.ConstantFoldsToSimpleInteger(S.getPreCond(), CondConstant))
+    return CondConstant ? NumIterations : Zero;
+  Address Count =
+      CGF.CreateMemTemp(S.getNumIterations()->getType(), "omp.scan.num.iters");
+  CGF.Builder.CreateStore(Zero, Count);
+  llvm::BasicBlock *ThenBB = CGF.createBasicBlock("omp.scan.precond.then");
+  llvm::BasicBlock *EndBB = CGF.createBasicBlock("omp.scan.precond.end");
+  emitPreCond(CGF, S, S.getPreCond(), ThenBB, EndBB, CGF.getProfileCount(&S));
+  CGF.EmitBlock(ThenBB);
+  CGF.Builder.CreateStore(NumIterations, Count);
+  CGF.EmitBranch(EndBB);
+  CGF.EmitBlock(EndBB);
+  return CGF.Builder.CreateLoad(Count);
+}
+
 /// Emits internal temp array declarations for the directive with inscan
 /// reductions.
 /// The code is the following:
@@ -4367,7 +4394,7 @@ static bool emitWorksharingDirective(CodeGenFunction &CGF,
     const auto &&NumIteratorsGen = [&S](CodeGenFunction &CGF) {
       CodeGenFunction::OMPLocalDeclMapRAII Scope(CGF);
       OMPLoopScope LoopScope(CGF, S);
-      return CGF.EmitScalarExpr(S.getNumIterations());
+      return emitScanNumIterations(CGF, S);
     };
     const auto &&FirstGen = [&S, HasCancel, EKind](CodeGenFunction &CGF) {
       CodeGenFunction::OMPCancelStackRAII CancelRegion(CGF, EKind, HasCancel);
@@ -5032,7 +5059,7 @@ void CodeGenFunction::EmitOMPParallelForDirective(
       CGCapturedStmtInfo CGSI(CR_OpenMP);
       CodeGenFunction::CGCapturedStmtRAII CapInfoRAII(CGF, &CGSI);
       OMPLoopScope LoopScope(CGF, S);
-      return CGF.EmitScalarExpr(S.getNumIterations());
+      return emitScanNumIterations(CGF, S);
     };
     bool IsInscan = llvm::any_of(S.getClausesOfKind<OMPReductionClause>(),
                      [](const OMPReductionClause *C) {
@@ -5066,7 +5093,7 @@ void CodeGenFunction::EmitOMPParallelForSimdDirective(
       CGCapturedStmtInfo CGSI(CR_OpenMP);
       CodeGenFunction::CGCapturedStmtRAII CapInfoRAII(CGF, &CGSI);
       OMPLoopScope LoopScope(CGF, S);
-      return CGF.EmitScalarExpr(S.getNumIterations());
+      return emitScanNumIterations(CGF, S);
     };
     bool IsInscan = llvm::any_of(S.getClausesOfKind<OMPReductionClause>(),
                      [](const OMPReductionClause *C) {
