@@ -4343,7 +4343,14 @@ static void emitScanBasedDirective(
   }
 
   CGF.OMPFirstScanLoop = false;
-  SecondGen(CGF);
+  {
+    // As for the first loop: the loop's pre-initializations are not left in
+    // the map, where the finals of a loop that is not combined with 'parallel'
+    // emit them again (with a trip count that is not a constant, a variable
+    // already in the map).
+    CodeGenFunction::OMPLocalDeclMapRAII Scope(CGF);
+    SecondGen(CGF);
+  }
 }
 
 static bool emitWorksharingDirective(CodeGenFunction &CGF,
