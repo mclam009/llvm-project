@@ -6780,6 +6780,9 @@ void __kmp_register_library_startup(void) {
       // TODO: /tmp might not always be the temporary directory. For now we will
       // not consider TMPDIR.
       int fd1 = -1;
+      // An earlier pass of this loop (which removed the stale file of a dead
+      // process) or, in a forked child, the parent allocated it already.
+      KMP_INTERNAL_FREE(temp_reg_status_file_name);
       temp_reg_status_file_name = __kmp_str_format("/tmp/%s", name);
       int tmp_preexist = 0;
       fd1 = open(temp_reg_status_file_name, O_CREAT | O_EXCL | O_RDWR, 0600);
@@ -6972,8 +6975,10 @@ void __kmp_unregister_library(void) {
 #if defined(KMP_USE_SHM)
   if (shm_name)
     KMP_INTERNAL_FREE(shm_name);
-  if (temp_reg_status_file_name)
-    KMP_INTERNAL_FREE(temp_reg_status_file_name);
+  // The runtime may register again (after a hard pause, for one), and the
+  // registration frees an earlier name.
+  KMP_INTERNAL_FREE(temp_reg_status_file_name);
+  temp_reg_status_file_name = nullptr;
 #endif
 
   KMP_INTERNAL_FREE(__kmp_registration_str);
