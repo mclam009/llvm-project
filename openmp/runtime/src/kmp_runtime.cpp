@@ -93,6 +93,7 @@ static void __kmp_partition_places(kmp_team_t *team,
                                    int update_master_only = 0);
 #endif
 static void __kmp_do_serial_initialize(void);
+static void __kmp_do_middle_initialize(void);
 #if ENABLE_LIBOMPTARGET
 static void __kmp_target_init(void);
 #endif // ENABLE_LIBOMPTARGET
@@ -2800,6 +2801,17 @@ void __kmp_set_num_threads(int new_nth, int gtid) {
     new_nth = __kmp_max_nth;
 
   KMP_COUNT_VALUE(OMP_set_numthreads, new_nth);
+
+  // The middle initialization gives every root that registered before it, and
+  // has not set its nthreads-var, the default, under __kmp_initz_lock. Run it
+  // or wait for it under that lock before this root sets its own, which also
+  // orders this root's accesses after those of a middle initialization that
+  // another root ran.
+  __kmp_acquire_bootstrap_lock(&__kmp_initz_lock);
+  if (!__kmp_init_middle)
+    __kmp_do_middle_initialize();
+  __kmp_release_bootstrap_lock(&__kmp_initz_lock);
+
   thread = __kmp_threads[gtid];
   if (thread->th.th_current_task->td_icvs.nproc == new_nth)
     return; // nothing to do
