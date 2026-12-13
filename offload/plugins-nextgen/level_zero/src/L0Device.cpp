@@ -563,7 +563,8 @@ Expected<InfoTreeNode> L0DeviceTy::obtainInfoImpl() {
   return Info;
 }
 
-Expected<GenericKernelTy &> L0DeviceTy::constructKernel(const char *Name) {
+Expected<GenericKernelTy &> L0DeviceTy::constructKernel(const char *Name,
+                                                       DeviceImageTy &) {
   // Allocate and construct the L0 kernel.
   L0KernelTy *L0Kernel = getPlugin().allocate<L0KernelTy>();
   if (!L0Kernel)
@@ -956,7 +957,7 @@ Error L0DeviceTy::callGlobalCtorDtorCommon(GenericPluginTy &Plugin,
     return CleanupBufferAndErr(std::move(Err));
 
   // Call the generated kernel to execute the constructors or destructors.
-  auto KernelOrErr = constructKernel(KernelName);
+  auto KernelOrErr = constructKernel(KernelName, Image);
   if (!KernelOrErr)
     return CleanupBufferAndErr(KernelOrErr.takeError());
 

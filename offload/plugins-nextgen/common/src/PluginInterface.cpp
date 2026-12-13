@@ -1920,7 +1920,7 @@ int32_t GenericPluginTy::get_function(__tgt_device_binary Binary,
 
   GenericDeviceTy &Device = Image.getDevice();
 
-  auto KernelOrErr = Device.constructKernel(Name);
+  auto KernelOrErr = Device.constructKernel(Name, Image);
   if (Error Err = KernelOrErr.takeError()) {
     REPORT() << "Failure to look up kernel: " << toString(std::move(Err));
     return OFFLOAD_FAIL;
