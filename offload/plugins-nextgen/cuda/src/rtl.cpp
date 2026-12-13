@@ -13,6 +13,7 @@
 #include <cassert>
 #include <cstddef>
 #include <cuda.h>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 
@@ -60,6 +61,11 @@ struct CUDADeviceImageTy : public DeviceImageTy {
                     std::unique_ptr<MemoryBuffer> &&TgtImage)
       : DeviceImageTy(ImageId, Device, std::move(TgtImage)), Module(nullptr) {}
 
+  GenericKernelTy &addKernel(std::unique_ptr<GenericKernelTy> Kernel) {
+    std::lock_guard<std::mutex> Guard(KernelsMutex);
+    return *Kernels.emplace_back(std::move(Kernel));
+  }
+
   /// Load the image as a CUDA module.
   Error loadModule() {
     assert(!Module && "Module already loaded");
@@ -88,6 +94,9 @@ struct CUDADeviceImageTy : public DeviceImageTy {
   CUmodule getModule() const { return Module; }
 
 private:
+  std::mutex KernelsMutex;
+  SmallVector<std::unique_ptr<GenericKernelTy>, 0> Kernels;
+
   /// The CUDA module that loaded the image.
   CUmodule Module;
 };
@@ -403,7 +412,7 @@ struct CUDADeviceTy : public GenericDeviceTy {
       return Err;
 
     // Destroy the associated memory and invalidate the object.
-    Plugin.free(Image);
+    delete Image;
     return Plugin::success();
   }
 
@@ -512,16 +521,10 @@ struct CUDADeviceTy : public GenericDeviceTy {
   }
 
   /// Allocate and construct a CUDA kernel.
-  Expected<GenericKernelTy &> constructKernel(const char *Name) override {
-    // Allocate and construct the CUDA kernel.
-    CUDAKernelTy *CUDAKernel = Plugin.allocate<CUDAKernelTy>();
-    if (!CUDAKernel)
-      return Plugin::error(ErrorCode::OUT_OF_RESOURCES,
-                           "failed to allocate memory for CUDA kernel");
-
-    new (CUDAKernel) CUDAKernelTy(Name);
-
-    return *CUDAKernel;
+  Expected<GenericKernelTy &> constructKernel(const char *Name,
+                                              DeviceImageTy &Image) override {
+    return static_cast<CUDADeviceImageTy &>(Image).addKernel(
+        std::make_unique<CUDAKernelTy>(Name));
   }
 
   /// Set the current context to this device's context.
@@ -567,14 +570,14 @@ struct CUDADeviceTy : public GenericDeviceTy {
       return std::move(Err);
 
     // Allocate and initialize the image object.
-    CUDADeviceImageTy *CUDAImage = Plugin.allocate<CUDADeviceImageTy>();
-    new (CUDAImage) CUDADeviceImageTy(ImageId, *this, std::move(TgtImage));
+    auto CUDAImage =
+        std::make_unique<CUDADeviceImageTy>(ImageId, *this, std::move(TgtImage));
 
     // Load the CUDA module.
     if (auto Err = CUDAImage->loadModule())
       return std::move(Err);
 
-    return CUDAImage;
+    return CUDAImage.release();
   }
 
   /// Allocate memory on the device or related to the device.

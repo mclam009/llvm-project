@@ -1241,7 +1241,8 @@ struct GenericDeviceTy : public DeviceAllocatorTy {
   }
 
   /// Allocate and construct a kernel object.
-  virtual Expected<GenericKernelTy &> constructKernel(const char *Name) = 0;
+  virtual Expected<GenericKernelTy &> constructKernel(const char *Name,
+                                                      DeviceImageTy &Image) = 0;
 
   /// Reference to the underlying plugin that created this device.
   GenericPluginTy &Plugin;
