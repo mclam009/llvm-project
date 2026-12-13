@@ -107,6 +107,9 @@ static void __kmp_target_init(void);
 #if defined(LIBOMP_ENABLE_SHARED_WORKERS_PROVIDER)
 namespace {
 
+sw_provider_team_api shared_workers_team_api = {};
+bool shared_workers_team_api_available = false;
+
 [[noreturn]] void __kmp_shared_workers_provider_fail(const char *path,
                                                      const char *detail) {
   std::fprintf(stderr,
@@ -160,6 +163,33 @@ void __kmp_shared_workers_provider_initialize() {
     __kmp_shared_workers_provider_fail(path, detail);
   }
 
+  dlerror();
+  sw_provider_team_query_fn team_query =
+      reinterpret_cast<sw_provider_team_query_fn>(
+          dlsym(provider_image, SW_PROVIDER_TEAM_QUERY_SYMBOL));
+  const char *team_symbol_error = dlerror();
+  if (team_symbol_error == nullptr && team_query != nullptr) {
+    sw_provider_team_api team_api = {};
+    const sw_provider_status team_status =
+        team_query(SW_PROVIDER_TEAM_ABI_VERSION, sizeof(team_api), &team_api);
+    if (team_status != SW_STATUS_OK
+        || team_api.abi_version != SW_PROVIDER_TEAM_ABI_VERSION
+        || team_api.struct_size < sizeof(team_api)
+        || team_api.reserve_team == nullptr
+        || team_api.commit_team == nullptr
+        || team_api.abort_team == nullptr
+        || team_api.join_release == nullptr) {
+      char detail[160];
+      std::snprintf(detail, sizeof(detail),
+                    "provider team ABI query failed (status=%d, version=%u, "
+                    "size=%u)",
+                    team_status, team_api.abi_version, team_api.struct_size);
+      __kmp_shared_workers_provider_fail(path, detail);
+    }
+    shared_workers_team_api = team_api;
+    shared_workers_team_api_available = true;
+  }
+
   const size_t path_size = std::strlen(path) + 1;
   loaded_path = static_cast<char *>(std::malloc(path_size));
   if (loaded_path == nullptr)
@@ -167,8 +197,10 @@ void __kmp_shared_workers_provider_initialize() {
   std::memcpy(loaded_path, path, path_size);
 
   std::fprintf(stderr,
-               "OMP: shared-workers provider loaded path=%s instance_id=%llu\n",
-               loaded_path, static_cast<unsigned long long>(api.instance_id));
+               "OMP: shared-workers provider loaded path=%s instance_id=%llu "
+               "team_api=%s\n",
+               loaded_path, static_cast<unsigned long long>(api.instance_id),
+               shared_workers_team_api_available ? "available" : "unavailable");
 }
 
 } // namespace
