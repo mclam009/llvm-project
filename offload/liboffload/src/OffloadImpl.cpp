@@ -1065,12 +1065,12 @@ Error olIsValidBinary_impl(ol_device_handle_t Device, const void *ProgData,
 
 Error olDestroyProgram_impl(ol_program_handle_t Program) {
   auto &Device = Program->Image->getDevice();
+  auto &LoadedImages = Device.LoadedImages;
+  auto I = llvm::find(LoadedImages, Program->Image);
   if (auto Err = Device.unloadBinary(Program->Image))
     return Err;
 
-  auto &LoadedImages = Device.LoadedImages;
-  LoadedImages.erase(
-      std::find(LoadedImages.begin(), LoadedImages.end(), Program->Image));
+  LoadedImages.erase(I);
 
   return olDestroy(Program);
 }
@@ -1191,7 +1191,7 @@ Error olGetSymbol_impl(ol_program_handle_t Program, const char *Name,
   case OL_SYMBOL_KIND_KERNEL: {
     auto &Kernel = Program->KernelSymbols[Name];
     if (!Kernel) {
-      auto KernelImpl = Device.constructKernel(Name);
+      auto KernelImpl = Device.constructKernel(Name, *Program->Image);
       if (!KernelImpl)
         return KernelImpl.takeError();
 
