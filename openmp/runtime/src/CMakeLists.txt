@@ -170,6 +170,11 @@ endif()
 add_library(obj.omp OBJECT ${LIBOMP_SOURCE_FILES})
 set_property(TARGET obj.omp PROPERTY FOLDER "OpenMP/Libraries")
 set_property(TARGET obj.omp PROPERTY POSITION_INDEPENDENT_CODE ON)
+if(LIBOMP_ENABLE_SHARED_WORKERS_PROVIDER)
+  target_include_directories(obj.omp PRIVATE
+    "${LIBOMP_SHARED_WORKERS_PROVIDER_INCLUDE_DIR}")
+  target_compile_definitions(obj.omp PRIVATE LIBOMP_ENABLE_SHARED_WORKERS_PROVIDER=1)
+endif()
 
 libomp_get_ldflags(LIBOMP_CONFIGURED_LDFLAGS)
 libomp_get_libflags(LIBOMP_CONFIGURED_LIBFLAGS)
