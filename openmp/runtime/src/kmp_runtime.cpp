@@ -6065,6 +6065,57 @@ void __kmp_free_thread(kmp_info_t *this_th) {
 
 /* ------------------------------------------------------------------------ */
 
+static void __kmp_launch_thread_assignment(kmp_info_t *this_thr) {
+  const int gtid = this_thr->th.th_info.ds.ds_gtid;
+  kmp_team_t **volatile pteam = &this_thr->th.th_team;
+
+#if OMPT_SUPPORT
+  if (ompt_enabled.enabled) {
+    this_thr->th.ompt_thread_info.state = ompt_state_overhead;
+  }
+#endif
+
+  /* have we been allocated? */
+  if (TCR_SYNC_PTR(*pteam) && !TCR_4(__kmp_global.g.g_done)) {
+    /* we were just woken up, so run our new task */
+    if (TCR_SYNC_PTR((*pteam)->t.t_pkfn) != NULL) {
+      int rc;
+      KA_TRACE(20,
+               ("__kmp_launch_thread: T#%d(%d:%d) invoke microtask = %p\n",
+                gtid, (*pteam)->t.t_id, __kmp_tid_from_gtid(gtid),
+                (*pteam)->t.t_pkfn));
+
+      updateHWFPControl(*pteam);
+
+#if OMPT_SUPPORT
+      if (ompt_enabled.enabled) {
+        this_thr->th.ompt_thread_info.state = ompt_state_work_parallel;
+      }
+#endif
+
+      rc = (*pteam)->t.t_invoke(gtid);
+      KMP_ASSERT(rc);
+
+      KMP_MB();
+      KA_TRACE(20, ("__kmp_launch_thread: T#%d(%d:%d) done microtask = %p\n",
+                    gtid, (*pteam)->t.t_id, __kmp_tid_from_gtid(gtid),
+                    (*pteam)->t.t_pkfn));
+    }
+#if OMPT_SUPPORT
+    if (ompt_enabled.enabled) {
+      /* no frame set while outside task */
+      __ompt_get_task_info_object(0)->frame.exit_frame = ompt_data_none;
+
+      this_thr->th.ompt_thread_info.state = ompt_state_overhead;
+    }
+#endif
+    /* join barrier after parallel region */
+    __kmp_join_barrier(gtid);
+  }
+}
+
+/* ------------------------------------------------------------------------ */
+
 void *__kmp_launch_thread(kmp_info_t *this_thr) {
 #if OMP_PROFILING_SUPPORT
   ProfileTraceFile = getenv("LIBOMPTARGET_PROFILE");
@@ -6074,8 +6125,6 @@ void *__kmp_launch_thread(kmp_info_t *this_thr) {
 #endif
 
   int gtid = this_thr->th.th_info.ds.ds_gtid;
-  /*    void                 *stack_data;*/
-  kmp_team_t **volatile pteam;
 
   KMP_MB();
   KA_TRACE(10, ("__kmp_launch_thread: T#%d start\n", gtid));
@@ -6118,51 +6167,7 @@ void *__kmp_launch_thread(kmp_info_t *this_thr) {
     /* No tid yet since not part of a team */
     __kmp_fork_barrier(gtid, KMP_GTID_DNE);
 
-#if OMPT_SUPPORT
-    if (ompt_enabled.enabled) {
-      this_thr->th.ompt_thread_info.state = ompt_state_overhead;
-    }
-#endif
-
-    pteam = &this_thr->th.th_team;
-
-    /* have we been allocated? */
-    if (TCR_SYNC_PTR(*pteam) && !TCR_4(__kmp_global.g.g_done)) {
-      /* we were just woken up, so run our new task */
-      if (TCR_SYNC_PTR((*pteam)->t.t_pkfn) != NULL) {
-        int rc;
-        KA_TRACE(20,
-                 ("__kmp_launch_thread: T#%d(%d:%d) invoke microtask = %p\n",
-                  gtid, (*pteam)->t.t_id, __kmp_tid_from_gtid(gtid),
-                  (*pteam)->t.t_pkfn));
-
-        updateHWFPControl(*pteam);
-
-#if OMPT_SUPPORT
-        if (ompt_enabled.enabled) {
-          this_thr->th.ompt_thread_info.state = ompt_state_work_parallel;
-        }
-#endif
-
-        rc = (*pteam)->t.t_invoke(gtid);
-        KMP_ASSERT(rc);
-
-        KMP_MB();
-        KA_TRACE(20, ("__kmp_launch_thread: T#%d(%d:%d) done microtask = %p\n",
-                      gtid, (*pteam)->t.t_id, __kmp_tid_from_gtid(gtid),
-                      (*pteam)->t.t_pkfn));
-      }
-#if OMPT_SUPPORT
-      if (ompt_enabled.enabled) {
-        /* no frame set while outside task */
-        __ompt_get_task_info_object(0)->frame.exit_frame = ompt_data_none;
-
-        this_thr->th.ompt_thread_info.state = ompt_state_overhead;
-      }
-#endif
-      /* join barrier after parallel region */
-      __kmp_join_barrier(gtid);
-    }
+    __kmp_launch_thread_assignment(this_thr);
   }
 
 #if OMPD_SUPPORT
