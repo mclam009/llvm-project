@@ -13939,8 +13939,10 @@ TreeTransform<Derived>::TransformOMPIteratorExpr(OMPIteratorExpr *E) {
     Data[I].AssignLoc = E->getAssignLoc(I);
     Data[I].ColonLoc = E->getColonLoc(I);
     Data[I].SecColonLoc = E->getSecondColonLoc(I);
+    // An iterator declared in a template pattern must be recreated in the
+    // instantiated context, even when its type and range are unchanged.
     NeedToRebuild =
-        NeedToRebuild ||
+        NeedToRebuild || D->getDeclContext() != SemaRef.CurContext ||
         (D->getTypeSourceInfo() && Data[I].Type.get().getTypePtrOrNull() !=
                                        D->getType().getTypePtrOrNull()) ||
         Range.Begin != Data[I].Range.Begin || Range.End != Data[I].Range.End ||
