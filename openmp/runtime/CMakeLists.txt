@@ -68,6 +68,21 @@ else()
 endif ()
 set(LIBOMP_ENABLE_ASSERTIONS ${LLVM_ENABLE_ASSERTIONS})
 
+option(LIBOMP_ENABLE_SHARED_WORKERS_PROVIDER
+  "Load the shared-workers provider during OpenMP runtime initialization" OFF)
+set(LIBOMP_SHARED_WORKERS_PROVIDER_INCLUDE_DIR "" CACHE PATH
+  "Directory containing shared_workers/provider.h")
+if(LIBOMP_ENABLE_SHARED_WORKERS_PROVIDER)
+  if(NOT UNIX)
+    message(FATAL_ERROR
+      "The shared-workers provider currently requires a UNIX dynamic loader")
+  endif()
+  if(NOT EXISTS "${LIBOMP_SHARED_WORKERS_PROVIDER_INCLUDE_DIR}/shared_workers/provider.h")
+    message(FATAL_ERROR
+      "LIBOMP_SHARED_WORKERS_PROVIDER_INCLUDE_DIR must contain shared_workers/provider.h")
+  endif()
+endif()
+
 # Time profiling support
 set(LIBOMP_PROFILING_SUPPORT ${OPENMP_ENABLE_LIBOMP_PROFILING})
 
