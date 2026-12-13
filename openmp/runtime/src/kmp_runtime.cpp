@@ -25,6 +25,13 @@
 #include "kmp_wrapper_getpid.h"
 #include "kmp_dispatch.h"
 #include "kmp_utils.h"
+#if defined(LIBOMP_ENABLE_SHARED_WORKERS_PROVIDER)
+#include "shared_workers/provider.h"
+#include <dlfcn.h>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#endif
 #if KMP_USE_HIER_SCHED
 #include "kmp_dispatch_hier.h"
 #endif
@@ -96,6 +103,77 @@ static void __kmp_do_serial_initialize(void);
 #if ENABLE_LIBOMPTARGET
 static void __kmp_target_init(void);
 #endif // ENABLE_LIBOMPTARGET
+
+#if defined(LIBOMP_ENABLE_SHARED_WORKERS_PROVIDER)
+namespace {
+
+[[noreturn]] void __kmp_shared_workers_provider_fail(const char *path,
+                                                     const char *detail) {
+  std::fprintf(stderr,
+               "OMP: shared-workers provider '%s': %s; refusing independent "
+               "OpenMP initialization\n",
+               path, detail);
+  std::fflush(stderr);
+  std::abort();
+}
+
+void __kmp_shared_workers_provider_initialize() {
+  static void *provider_image = nullptr;
+  static char *loaded_path = nullptr;
+  const char *path = std::getenv("PARALLEL_LAB_SHARED_WORKERS_PROVIDER");
+
+  if (loaded_path != nullptr) {
+    if (path != nullptr && std::strcmp(path, loaded_path) != 0)
+      __kmp_shared_workers_provider_fail(
+          path, "provider path changed after runtime initialization");
+    return;
+  }
+  if (path == nullptr)
+    return;
+  if (path[0] != '/')
+    __kmp_shared_workers_provider_fail(path, "provider path must be absolute");
+
+  provider_image = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+  if (provider_image == nullptr) {
+    const char *error = dlerror();
+    __kmp_shared_workers_provider_fail(
+        path, error != nullptr ? error : "dynamic loader failed");
+  }
+
+  dlerror();
+  sw_provider_query_fn query = reinterpret_cast<sw_provider_query_fn>(
+      dlsym(provider_image, SW_PROVIDER_QUERY_SYMBOL));
+  const char *symbol_error = dlerror();
+  if (symbol_error != nullptr || query == nullptr)
+    __kmp_shared_workers_provider_fail(
+        path, symbol_error != nullptr ? symbol_error : "provider query symbol is null");
+
+  sw_provider_api api = {};
+  const sw_provider_status status =
+      query(SW_PROVIDER_ABI_VERSION, sizeof(api), &api);
+  if (status != SW_STATUS_OK || api.abi_version != SW_PROVIDER_ABI_VERSION ||
+      api.struct_size < sizeof(api)) {
+    char detail[160];
+    std::snprintf(detail, sizeof(detail),
+                  "provider ABI query failed (status=%d, version=%u, size=%u)",
+                  status, api.abi_version, api.struct_size);
+    __kmp_shared_workers_provider_fail(path, detail);
+  }
+
+  const size_t path_size = std::strlen(path) + 1;
+  loaded_path = static_cast<char *>(std::malloc(path_size));
+  if (loaded_path == nullptr)
+    __kmp_shared_workers_provider_fail(path, "could not retain provider path");
+  std::memcpy(loaded_path, path, path_size);
+
+  std::fprintf(stderr,
+               "OMP: shared-workers provider loaded path=%s instance_id=%llu\n",
+               loaded_path, static_cast<unsigned long long>(api.instance_id));
+}
+
+} // namespace
+#endif
+
 void __kmp_fork_barrier(int gtid, int tid);
 void __kmp_join_barrier(int gtid);
 void __kmp_setup_icv_copy(kmp_team_t *team, int new_nproc,
@@ -7237,6 +7315,10 @@ static void __kmp_do_serial_initialize(void) {
   __kmp_init_nesting_mode();
 
   __kmp_env_initialize(NULL);
+
+#if defined(LIBOMP_ENABLE_SHARED_WORKERS_PROVIDER)
+  __kmp_shared_workers_provider_initialize();
+#endif
 
 #if KMP_HAVE_MWAIT || KMP_HAVE_UMWAIT
   __kmp_user_level_mwait_init();
