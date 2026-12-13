@@ -235,14 +235,19 @@ int32_t __kmpc_gpu_xteam_reduce_nowait(IdentTy *Loc, void *reduce_data,
   uint32_t ThreadId;
   uint32_t NumThreads;
 
-  if (mapping::isSPMDMode()) {
+  // OpenMPOpt can run a generic kernel in SPMD mode but only allow its
+  // initial thread to reach the user code. The other lanes must not be used
+  // in a workgroup barrier or shuffle to combine partial results.
+  const bool IsSPMD = mapping::isSPMDMode();
+  const bool AllThreadsParticipate =
+      IsSPMD && !(state::getKernelEnvironment().Configuration.ExecMode &
+                  OMP_TGT_EXEC_MODE_GENERIC);
+  if (AllThreadsParticipate) {
     // In SPMD mode all workers participate in the teams reduction.
     ThreadId = mapping::getThreadIdInBlock();
     NumThreads = mapping::getNumberOfThreadsInBlock();
   } else {
-    // In generic mode, only the team master participates in the teams
-    // reduction because the workers are waiting for parallel work.
-    if (!mapping::isMainThreadInGenericMode())
+    if (!mapping::isInitialThreadInLevel0(IsSPMD))
       return 0;
     ThreadId = 0;
     NumThreads = 1;
@@ -272,7 +277,7 @@ int32_t __kmpc_gpu_xteam_reduce_nowait(IdentTy *Loc, void *reduce_data,
 
   // This sync is needed so that all threads from last team see the shared teams
   // done counter value and know that they are in the last team.
-  if (mapping::isSPMDMode())
+  if (AllThreadsParticipate)
     synchronize::threadsAligned(atomic::acq_rel);
 
   // If teams done counter reaches NumTeams-1, this is the last team.
