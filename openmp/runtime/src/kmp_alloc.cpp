@@ -2692,6 +2692,12 @@ void ___kmp_fast_free(kmp_info_t *this_thr, void *ptr KMP_SRC_LOC_DECL) {
     *((void **)ptr) = this_thr->th.th_free_lists[index].th_free_list_self;
     this_thr->th.th_free_lists[index].th_free_list_self = ptr;
   } else {
+#if defined(LIBOMP_ENABLE_SHARED_WORKERS_PROVIDER)
+    // A foreign free list may outlive the loan (or disappear with it).
+    // Return the block to its owning allocator before the descriptor retires.
+    if (alloc_thr->th.th_borrowed || this_thr->th.th_borrowed)
+      goto free_call;
+#endif
     void *head = this_thr->th.th_free_lists[index].th_free_list_other;
     if (head == NULL) {
       // Create new free list

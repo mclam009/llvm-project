@@ -524,6 +524,28 @@ static kmp_int32 __kmp_set_stack_info(int gtid, kmp_info_t *th) {
   return FALSE;
 }
 
+#if defined(LIBOMP_ENABLE_SHARED_WORKERS_PROVIDER)
+int __kmp_attach_shared_worker(int gtid, kmp_info_t *th) {
+  th->th.th_info.ds.ds_thread = pthread_self();
+#if KMP_OS_DARWIN
+  void *stack_top = pthread_get_stackaddr_np(pthread_self());
+  size_t stack_size = pthread_get_stacksize_np(pthread_self());
+  if (stack_top == nullptr || stack_size == 0 ||
+      reinterpret_cast<uintptr_t>(stack_top) < stack_size)
+    return FALSE;
+  th->th.th_info.ds.ds_stackbase = stack_top;
+  th->th.th_info.ds.ds_stacksize = stack_size;
+  th->th.th_info.ds.ds_stackgrow = FALSE;
+  return TRUE;
+#elif KMP_OS_LINUX
+  return __kmp_set_stack_info(gtid, th);
+#else
+  (void)gtid;
+  return FALSE;
+#endif
+}
+#endif
+
 static void *__kmp_launch_worker(void *thr) {
   int status, old_type, old_state;
 #ifdef KMP_BLOCK_SIGNALS
