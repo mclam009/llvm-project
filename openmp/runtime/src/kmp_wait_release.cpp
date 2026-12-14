@@ -42,6 +42,7 @@ void __kmp_mwait_oncore(int th_gtid, kmp_flag_oncore *flag) {
 }
 
 template void __kmp_mwait_32<false, false>(int, kmp_flag_32<false, false> *);
+template void __kmp_mwait_32<false, true>(int, kmp_flag_32<false, true> *);
 template void __kmp_mwait_64<false, true>(int, kmp_flag_64<false, true> *);
 template void __kmp_mwait_64<true, false>(int, kmp_flag_64<true, false> *);
 template void
