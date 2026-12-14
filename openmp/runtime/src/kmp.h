@@ -3012,8 +3012,12 @@ typedef struct KMP_ALIGN_CACHE kmp_base_info {
   volatile kmp_uint32 th_spin_here; /* thread-local location for spinning */
   /* while awaiting queuing lock acquire */
 
-  volatile void *th_sleep_loc; // this points at a kmp_flag<T>
-  flag_type th_sleep_loc_type; // enum type of flag stored in th_sleep_loc
+  // The flag that the thread sleeps on (a kmp_flag<T>) and its type. Apart
+  // from their initialization, only a holder of th_suspend_mx stores them.
+  // Other threads may load them without the lock to see whether the thread may
+  // be sleeping, but use the flag only after loading both again under the lock.
+  std::atomic<void *> th_sleep_loc;
+  std::atomic<flag_type> th_sleep_loc_type;
 
   ident_t *th_ident;
   unsigned th_x; // Random number generator data

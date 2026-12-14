@@ -5697,7 +5697,7 @@ void __kmp_free_team(kmp_root_t *root, kmp_team_t *team, kmp_info_t *master) {
           }
 #endif
           // first check if thread is sleeping
-          if (th->th.th_sleep_loc)
+          if (KMP_ATOMIC_LD_RLX(&th->th.th_sleep_loc))
             __kmp_null_resume_wrapper(th);
           KMP_CPU_PAUSE();
         }
@@ -9191,8 +9191,9 @@ void __kmp_resize_dist_barrier(kmp_team_t *team, int old_nthreads,
     for (int f = 1; f < old_nthreads; ++f) {
       if (other_threads[f]->th.th_used_in_team.load() != 0) {
         if (__kmp_dflt_blocktime != KMP_MAX_BLOCKTIME) { // Wake up the workers
-          kmp_atomic_flag_64<> *flag = (kmp_atomic_flag_64<> *)CCAST(
-              void *, other_threads[f]->th.th_sleep_loc);
+          kmp_atomic_flag_64<> *flag =
+              (kmp_atomic_flag_64<> *)KMP_ATOMIC_LD_RLX(
+                  &other_threads[f]->th.th_sleep_loc);
           __kmp_atomic_resume_64(other_threads[f]->th.th_info.ds.ds_gtid, flag);
         }
       } else {

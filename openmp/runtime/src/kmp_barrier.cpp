@@ -2380,7 +2380,7 @@ void __kmp_join_barrier(int gtid) {
         continue;
       team_thread->th.th_stats->setIdleFlag();
       if (__kmp_dflt_blocktime != KMP_MAX_BLOCKTIME &&
-          team_thread->th.th_sleep_loc != NULL)
+          KMP_ATOMIC_LD_RLX(&team_thread->th.th_sleep_loc) != NULL)
         __kmp_null_resume_wrapper(team_thread);
     }
 #endif

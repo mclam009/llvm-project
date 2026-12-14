@@ -242,8 +242,8 @@ static void __kmp_win32_cond_wait(kmp_win32_cond_t *cv, kmp_win32_mutex_t *mx,
       }
       // condition fulfilled, exiting
       flag->unset_sleeping();
-      TCW_PTR(th->th.th_sleep_loc, NULL);
-      th->th.th_sleep_loc_type = flag_unset;
+      KMP_ATOMIC_ST_RLX(&th->th.th_sleep_loc, (void *)NULL);
+      KMP_ATOMIC_ST_RLX(&th->th.th_sleep_loc_type, flag_unset);
       KF_TRACE(50, ("__kmp_win32_cond_wait: exiting, condition "
                     "fulfilled: flag's loc(%p): %u\n",
                     flag->get(), (unsigned int)flag->load()));
@@ -376,13 +376,13 @@ static inline void __kmp_suspend_template(int th_gtid, C *flag) {
   /* TODO: shouldn't this use release semantics to ensure that
      __kmp_suspend_initialize_thread gets called first? */
   old_spin = flag->set_sleeping();
-  TCW_PTR(th->th.th_sleep_loc, (void *)flag);
-  th->th.th_sleep_loc_type = flag->get_type();
+  KMP_ATOMIC_ST_RLX(&th->th.th_sleep_loc, (void *)flag);
+  KMP_ATOMIC_ST_RLX(&th->th.th_sleep_loc_type, flag->get_type());
   if (__kmp_dflt_blocktime == KMP_MAX_BLOCKTIME &&
       __kmp_pause_status != kmp_soft_paused) {
     flag->unset_sleeping();
-    TCW_PTR(th->th.th_sleep_loc, NULL);
-    th->th.th_sleep_loc_type = flag_unset;
+    KMP_ATOMIC_ST_RLX(&th->th.th_sleep_loc, (void *)NULL);
+    KMP_ATOMIC_ST_RLX(&th->th.th_sleep_loc_type, flag_unset);
     __kmp_unlock_suspend_mx(th);
     return;
   }
@@ -393,8 +393,8 @@ static inline void __kmp_suspend_template(int th_gtid, C *flag) {
 
   if (flag->done_check_val(old_spin) || flag->done_check()) {
     flag->unset_sleeping();
-    TCW_PTR(th->th.th_sleep_loc, NULL);
-    th->th.th_sleep_loc_type = flag_unset;
+    KMP_ATOMIC_ST_RLX(&th->th.th_sleep_loc, (void *)NULL);
+    KMP_ATOMIC_ST_RLX(&th->th.th_sleep_loc_type, flag_unset);
     KF_TRACE(5, ("__kmp_suspend_template: T#%d false alarm, reset sleep bit "
                  "for flag's loc(%p)\n",
                  th_gtid, flag->get()));
@@ -423,8 +423,9 @@ static inline void __kmp_suspend_template(int th_gtid, C *flag) {
         deactivated = TRUE;
       }
 
-      KMP_DEBUG_ASSERT(th->th.th_sleep_loc);
-      KMP_DEBUG_ASSERT(th->th.th_sleep_loc_type == flag->get_type());
+      KMP_DEBUG_ASSERT(KMP_ATOMIC_LD_RLX(&th->th.th_sleep_loc));
+      KMP_DEBUG_ASSERT(KMP_ATOMIC_LD_RLX(&th->th.th_sleep_loc_type) ==
+                       flag->get_type());
 
       __kmp_win32_cond_wait(&th->th.th_suspend_cv, &th->th.th_suspend_mx, th,
                             flag);
@@ -440,11 +441,11 @@ static inline void __kmp_suspend_template(int th_gtid, C *flag) {
 
     // We may have had the loop variable set before entering the loop body;
     // so we need to reset sleep_loc.
-    TCW_PTR(th->th.th_sleep_loc, NULL);
-    th->th.th_sleep_loc_type = flag_unset;
+    KMP_ATOMIC_ST_RLX(&th->th.th_sleep_loc, (void *)NULL);
+    KMP_ATOMIC_ST_RLX(&th->th.th_sleep_loc_type, flag_unset);
 
     KMP_DEBUG_ASSERT(!flag->is_sleeping());
-    KMP_DEBUG_ASSERT(!th->th.th_sleep_loc);
+    KMP_DEBUG_ASSERT(!KMP_ATOMIC_LD_RLX(&th->th.th_sleep_loc));
 
     // Mark the thread as active again (if it was previous marked as inactive)
     if (deactivated) {
@@ -500,20 +501,33 @@ static inline void __kmp_resume_template(int target_gtid, C *flag) {
   __kmp_suspend_initialize_thread(th);
   __kmp_lock_suspend_mx(th);
 
-  if (!flag || flag != th->th.th_sleep_loc) {
+  void *sleep_loc = KMP_ATOMIC_LD_RLX(&th->th.th_sleep_loc);
+  if (!flag || flag != sleep_loc) {
     // coming from __kmp_null_resume_wrapper, or thread is now sleeping on a
     // different location; wake up at new location
-    flag = (C *)th->th.th_sleep_loc;
+    flag = (C *)sleep_loc;
   }
 
   // First, check if the flag is null or its type has changed. If so, someone
   // else woke it up.
-  if (!flag || flag->get_type() != th->th.th_sleep_loc_type) {
-    // simply shows what flag was cast to
+  if (!flag) { // Thread doesn't appear to be sleeping on anything
     KF_TRACE(5, ("__kmp_resume_template: T#%d exiting, thread T#%d already "
                  "awake: flag's loc(%p)\n",
                  gtid, target_gtid, NULL));
     __kmp_unlock_suspend_mx(th);
+    return;
+  } else if (KMP_ATOMIC_LD_RLX(&th->th.th_sleep_loc_type) !=
+             C::get_ptr_type()) {
+    // The thread sleeps on a flag of another type, which only a function for
+    // that type may use; possibly the thread is sleeping on something else.
+    // Try null resume again.
+    KF_TRACE(5,
+             ("__kmp_resume_template: T#%d retrying, thread T#%d Mismatch "
+              "flag(%p) type=%d ptr_type=%d\n",
+              gtid, target_gtid, flag,
+              KMP_ATOMIC_LD_RLX(&th->th.th_sleep_loc_type), C::get_ptr_type()));
+    __kmp_unlock_suspend_mx(th);
+    __kmp_null_resume_wrapper(th);
     return;
   } else {
     if (!flag->is_sleeping()) {
@@ -526,8 +540,8 @@ static inline void __kmp_resume_template(int target_gtid, C *flag) {
   }
   KMP_DEBUG_ASSERT(flag);
   flag->unset_sleeping();
-  TCW_PTR(th->th.th_sleep_loc, NULL);
-  th->th.th_sleep_loc_type = flag_unset;
+  KMP_ATOMIC_ST_RLX(&th->th.th_sleep_loc, (void *)NULL);
+  KMP_ATOMIC_ST_RLX(&th->th.th_sleep_loc_type, flag_unset);
 
   KF_TRACE(5, ("__kmp_resume_template: T#%d about to wakeup T#%d, reset sleep "
                "bit for flag's loc(%p)\n",

@@ -753,8 +753,8 @@ static inline void __kmp_mwait_template(int th_gtid, C *flag) {
       flag->unset_sleeping();
     else {
       // if flag changes here, wake-up happens immediately
-      TCW_PTR(th->th.th_sleep_loc, (void *)flag);
-      th->th.th_sleep_loc_type = flag->get_type();
+      KMP_ATOMIC_ST_RLX(&th->th.th_sleep_loc, (void *)flag);
+      KMP_ATOMIC_ST_RLX(&th->th.th_sleep_loc_type, flag->get_type());
       __kmp_unlock_suspend_mx(th);
       KF_TRACE(50, ("__kmp_mwait_template: T#%d calling mwait\n", th_gtid));
 #if KMP_HAVE_UMWAIT
@@ -771,8 +771,8 @@ static inline void __kmp_mwait_template(int th_gtid, C *flag) {
       // Clean up sleep info; doesn't matter how/why this thread stopped waiting
       if (flag->is_sleeping())
         flag->unset_sleeping();
-      TCW_PTR(th->th.th_sleep_loc, NULL);
-      th->th.th_sleep_loc_type = flag_unset;
+      KMP_ATOMIC_ST_RLX(&th->th.th_sleep_loc, (void *)NULL);
+      KMP_ATOMIC_ST_RLX(&th->th.th_sleep_loc_type, flag_unset);
     }
     // Mark thread as active again
     th->th.th_active = TRUE;
@@ -854,7 +854,7 @@ public:
           this_thr, this USE_ITT_BUILD_ARG(itt_sync_obj));
   }
   void release() { __kmp_release_template(this); }
-  flag_type get_ptr_type() { return flag32; }
+  static flag_type get_ptr_type() { return flag32; }
 };
 
 template <bool Cancellable, bool Sleepable>
@@ -890,7 +890,7 @@ public:
           this_thr, this USE_ITT_BUILD_ARG(itt_sync_obj));
   }
   void release() { __kmp_release_template(this); }
-  flag_type get_ptr_type() { return flag64; }
+  static flag_type get_ptr_type() { return flag64; }
 };
 
 template <bool Cancellable, bool Sleepable>
@@ -928,7 +928,7 @@ public:
           this_thr, this USE_ITT_BUILD_ARG(itt_sync_obj));
   }
   void release() { __kmp_release_template(this); }
-  flag_type get_ptr_type() { return atomic_flag64; }
+  static flag_type get_ptr_type() { return atomic_flag64; }
 };
 
 // Hierarchical 64-bit on-core barrier instantiation
@@ -1021,13 +1021,15 @@ public:
 #endif
   }
   enum barrier_type get_bt() { return bt; }
-  flag_type get_ptr_type() { return flag_oncore; }
+  static flag_type get_ptr_type() { return flag_oncore; }
 };
 
 static inline void __kmp_null_resume_wrapper(kmp_info_t *thr) {
   int gtid = __kmp_gtid_from_thread(thr);
-  void *flag = CCAST(void *, thr->th.th_sleep_loc);
-  flag_type type = thr->th.th_sleep_loc_type;
+  // Without the suspend lock the two can be stale or from different sleeps;
+  // the resume functions load them again under the lock before they use them.
+  void *flag = KMP_ATOMIC_LD_RLX(&thr->th.th_sleep_loc);
+  flag_type type = KMP_ATOMIC_LD_RLX(&thr->th.th_sleep_loc_type);
   if (!flag)
     return;
   // Attempt to wake up a thread: examine its type and call appropriate template

@@ -1872,7 +1872,7 @@ kmp_int32 __kmp_omp_task(kmp_int32 gtid, kmp_task_t *new_task,
       kmp_info_t *thread = team->t.t_threads[i];
       if (thread == this_thr)
         continue;
-      if (thread->th.th_sleep_loc != NULL) {
+      if (KMP_ATOMIC_LD_RLX(&thread->th.th_sleep_loc) != NULL) {
         __kmp_null_resume_wrapper(thread);
         break; // awake one thread at a time
       }
@@ -3245,8 +3245,7 @@ static inline int __kmp_execute_tasks_template(
             asleep = 0;
             if ((__kmp_tasking_mode == tskm_task_teams) &&
                 (__kmp_dflt_blocktime != KMP_MAX_BLOCKTIME) &&
-                (TCR_PTR(CCAST(void *, other_thread->th.th_sleep_loc)) !=
-                 NULL)) {
+                (KMP_ATOMIC_LD_RLX(&other_thread->th.th_sleep_loc) != NULL)) {
               asleep = 1;
               __kmp_null_resume_wrapper(other_thread);
               // A sleeping thread should not have any tasks on it's queue.
@@ -3504,8 +3503,7 @@ static void __kmp_enable_tasking(kmp_task_team_t *task_team,
       // To work around this, __kmp_execute_tasks_template() periodically checks
       // see if other threads are sleeping (using the same random mechanism that
       // is used for task stealing) and awakens them if they are.
-      if ((sleep_loc = TCR_PTR(CCAST(void *, thread->th.th_sleep_loc))) !=
-          NULL) {
+      if ((sleep_loc = KMP_ATOMIC_LD_RLX(&thread->th.th_sleep_loc)) != NULL) {
         KF_TRACE(50, ("__kmp_enable_tasking: T#%d waking up thread T#%d\n",
                       __kmp_gtid_from_thread(this_thr),
                       __kmp_gtid_from_thread(thread)));
@@ -3923,8 +3921,7 @@ void __kmp_wait_to_unref_task_teams(void) {
       if (__kmp_dflt_blocktime != KMP_MAX_BLOCKTIME) {
         void *sleep_loc;
         // If the thread is sleeping, awaken it.
-        if ((sleep_loc = TCR_PTR(CCAST(void *, thread->th.th_sleep_loc))) !=
-            NULL) {
+        if ((sleep_loc = KMP_ATOMIC_LD_RLX(&thread->th.th_sleep_loc)) != NULL) {
           KA_TRACE(
               10,
               ("__kmp_wait_to_unref_task_team: T#%d waking up thread T#%d\n",
@@ -4338,7 +4335,7 @@ void __kmpc_give_task(kmp_task_t *ptask, kmp_int32 start = 0) {
     // awake at least one thread to execute given task
     for (int i = 0; i < nthreads; ++i) {
       thread = team->t.t_threads[i];
-      if (thread->th.th_sleep_loc != NULL) {
+      if (KMP_ATOMIC_LD_RLX(&thread->th.th_sleep_loc) != NULL) {
         __kmp_null_resume_wrapper(thread);
         break;
       }
