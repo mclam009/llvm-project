@@ -435,7 +435,8 @@ static void __kmp_dist_barrier_release(
         // struct. The 0 value tells anyone looking that this thread is spinning
         // or sleeping until this location becomes 3 again; 3 is the transition
         // state to get to 1 which is waiting on go and being in the team
-        kmp_flag_32<false, false> my_flag(&(this_thr->th.th_used_in_team), 3);
+        kmp_flag_32<false, true> my_flag(&(this_thr->th.th_used_in_team), 3,
+                                         &(this_thr->th.th_used_in_team_sleep));
         if (KMP_COMPARE_AND_STORE_ACQ32(&(this_thr->th.th_used_in_team), 2,
                                         0) ||
             this_thr->th.th_used_in_team.load() == 0) {

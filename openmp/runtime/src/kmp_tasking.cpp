@@ -3433,6 +3433,13 @@ __kmp_execute_tasks_32<false, false>(kmp_info_t *, kmp_int32,
                                      kmp_flag_32<false, false> *, int,
                                      int *USE_ITT_BUILD_ARG(void *), kmp_int32);
 
+// For the sleepable wait of the distributed barrier in kmp_barrier.cpp.
+template int __kmp_execute_tasks_32<false, true>(kmp_info_t *, kmp_int32,
+                                                 kmp_flag_32<false, true> *,
+                                                 int,
+                                                 int *USE_ITT_BUILD_ARG(void *),
+                                                 kmp_int32);
+
 template int __kmp_execute_tasks_64<false, true>(kmp_info_t *, kmp_int32,
                                                  kmp_flag_64<false, true> *,
                                                  int,

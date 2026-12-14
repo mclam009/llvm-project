@@ -3037,6 +3037,9 @@ typedef struct KMP_ALIGN_CACHE kmp_base_info {
   std::atomic<kmp_uint32> th_used_in_team; // Flag indicating use in team
   // 0 = not used in team; 1 = used in team;
   // 2 = transitioning to not used in team; 3 = transitioning to used in team
+  // The sleep location of the wait while th_used_in_team is 0; a sleep bit in
+  // th_used_in_team would change its states.
+  std::atomic<bool> th_used_in_team_sleep;
   struct cons_header *th_cons; // used for consistency check
 #if KMP_USE_HIER_SCHED
   // used for hierarchical scheduling
@@ -4660,6 +4663,10 @@ extern void __kmp_mwait_oncore(int th_gtid, kmp_flag_oncore *flag);
 #endif
 template <bool C, bool S>
 extern void __kmp_resume_32(int target_gtid, kmp_flag_32<C, S> *flag);
+// No thread sleeps on a kmp_flag_32 that cannot sleep, and a resume function
+// uses the flag that a thread sleeps on as an object of its own flag class.
+template <>
+void __kmp_resume_32<false, false>(int, kmp_flag_32<false, false> *) = delete;
 template <bool C, bool S>
 extern void __kmp_resume_64(int target_gtid, kmp_flag_64<C, S> *flag);
 template <bool C, bool S>

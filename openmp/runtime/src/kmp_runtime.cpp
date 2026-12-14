@@ -4642,6 +4642,7 @@ kmp_info_t *__kmp_allocate_thread(kmp_root_t *root, kmp_team_t *team,
 
   TCW_PTR(new_thr->th.th_sleep_loc, NULL);
   new_thr->th.th_sleep_loc_type = flag_unset;
+  new_thr->th.th_used_in_team_sleep = false;
 
   new_thr->th.th_spin_here = FALSE;
   new_thr->th.th_next_waiting = 0;
@@ -6176,7 +6177,8 @@ static void __kmp_reap_thread(kmp_info_t *thread, int is_root) {
         while (
             !KMP_COMPARE_AND_STORE_ACQ32(&(thread->th.th_used_in_team), 0, 3))
           KMP_CPU_PAUSE();
-        __kmp_resume_32(gtid, (kmp_flag_32<false, false> *)NULL);
+        // Wake it from the sleepable wait of __kmp_dist_barrier_release.
+        __kmp_resume_32(gtid, (kmp_flag_32<false, true> *)NULL);
       } else {
         /* Need release fence here to prevent seg faults for tree forkjoin
            barrier (GEH) */
@@ -9221,7 +9223,7 @@ void __kmp_add_threads_to_team(kmp_team_t *team, int new_nthreads) {
         &(team->t.t_threads[f]->th.th_used_in_team), 0, 3);
     if (__kmp_dflt_blocktime != KMP_MAX_BLOCKTIME) { // Wake up sleeping threads
       __kmp_resume_32(team->t.t_threads[f]->th.th_info.ds.ds_gtid,
-                      (kmp_flag_32<false, false> *)NULL);
+                      (kmp_flag_32<false, true> *)NULL);
     }
   }
   // The threads should be transitioning to the team; when they are done, they
