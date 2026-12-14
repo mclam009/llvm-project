@@ -1922,9 +1922,6 @@ static int __kmp_barrier_template(enum barrier_type bt, int gtid, int is_split,
       this_thr->th.th_local.reduce_data = reduce_data;
     }
 
-    if (KMP_MASTER_TID(tid) && __kmp_tasking_mode != tskm_immediate_exec)
-      __kmp_task_team_setup(this_thr, team);
-
     if (cancellable) {
       cancelled = __kmp_linear_barrier_gather_cancellable(
           bt, this_thr, gtid, tid, reduce USE_ITT_BUILD_ARG(itt_sync_obj));
@@ -1962,6 +1959,9 @@ static int __kmp_barrier_template(enum barrier_type bt, int gtid, int is_split,
     if (KMP_MASTER_TID(tid)) {
       status = 0;
       if (__kmp_tasking_mode != tskm_immediate_exec && !cancelled) {
+        // Workers can run tasks from the other task team until they leave the
+        // previous release phase; only a completed gather shows they all have.
+        __kmp_task_team_setup(this_thr, team);
         __kmp_task_team_wait(this_thr, team USE_ITT_BUILD_ARG(itt_sync_obj));
       }
 #if USE_DEBUGGER
