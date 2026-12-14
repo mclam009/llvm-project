@@ -14,6 +14,32 @@
 #include "kmp_io.h"
 #include "kmp_wrapper_malloc.h"
 
+#if defined(LIBOMP_ENABLE_SHARED_WORKERS_PROVIDER)
+#include <atomic>
+namespace {
+std::atomic<size_t> borrowed_bget_allocations{0};
+std::atomic<size_t> borrowed_bget_frees{0};
+}
+#endif
+
+extern "C" {
+KMP_EXPORT size_t
+__kmp_shared_workers_test_borrowed_bget_allocation_count(void) {
+#if defined(LIBOMP_ENABLE_SHARED_WORKERS_PROVIDER)
+  return borrowed_bget_allocations.load(std::memory_order_relaxed);
+#else
+  return 0;
+#endif
+}
+KMP_EXPORT size_t __kmp_shared_workers_test_borrowed_bget_free_count(void) {
+#if defined(LIBOMP_ENABLE_SHARED_WORKERS_PROVIDER)
+  return borrowed_bget_frees.load(std::memory_order_relaxed);
+#else
+  return 0;
+#endif
+}
+}
+
 #if KMP_HWLOC_ENABLED
 #if HWLOC_API_VERSION > 0x00020300
 #define KMP_HWLOC_LOCATION_TYPE_CPUSET HWLOC_LOCATION_TYPE_CPUSET
@@ -465,11 +491,19 @@ static void *bget(kmp_info_t *th, bufsize requested_size) {
 
   use_blink = (thr->mode == bget_mode_lifo);
 
+  // A loan can end before the last free. Never take a pooled block or
+  // record a return queue owned by the temporary worker descriptor.
+#if defined(LIBOMP_ENABLE_SHARED_WORKERS_PROVIDER)
+  const bool borrowed = th->th.th_borrowed;
+#else
+  constexpr bool borrowed = false;
+#endif
+
   /* If a compact function was provided in the call to bectl(), wrap
      a loop around the allocation process  to  allow  compaction  to
      intervene in case we don't find a suitable buffer in the chain. */
 
-  for (;;) {
+  while (!borrowed) {
     int bin;
 
     for (bin = bget_get_bin(size); bin < MAX_BGET_BINS; ++bin) {
@@ -589,9 +623,8 @@ static void *bget(kmp_info_t *th, bufsize requested_size) {
 
   /* Don't give up yet -- look in the reserve supply. */
   if (thr->acqfcn != 0) {
-    if (size > (bufsize)(thr->exp_incr - sizeof(bhead_t))) {
-      /* Request is too large to fit in a single expansion block.
-         Try to satisfy it by a direct buffer acquisition. */
+    if (borrowed || size > (bufsize)(thr->exp_incr - sizeof(bhead_t))) {
+      // Borrowed or oversized allocations need a direct buffer.
       bdhead_t *bdh;
 
       size += sizeof(bdhead_t) - sizeof(bhead_t);
@@ -605,13 +638,17 @@ static void *bget(kmp_info_t *th, bufsize requested_size) {
         // Mark the buffer special by setting size field of its header to zero.
         bdh->bh.bb.bsize = 0;
 
-        /* Mark this buffer as owned by this thread. */
-        TCW_PTR(bdh->bh.bb.bthr, th); // don't mark buffer as allocated,
-        // because direct buffer never goes to free list
+        TCW_PTR(bdh->bh.bb.bthr, borrowed ? nullptr : th);
+#if defined(LIBOMP_ENABLE_SHARED_WORKERS_PROVIDER)
+        if (borrowed)
+          borrowed_bget_allocations.fetch_add(1, std::memory_order_relaxed);
+#endif
         bdh->bh.bb.prevfree = 0;
         bdh->tsize = size;
 #if BufStats
-        thr->totalloc += (size_t)size;
+        // Loan-scoped direct buffers are outside per-thread BGET byte totals.
+        if (!borrowed)
+          thr->totalloc += (size_t)size;
         thr->numget++; /* Increment number of bget() calls */
         thr->numdget++; /* Direct bget() call count */
 #endif
@@ -727,8 +764,16 @@ static void brel(kmp_info_t *th, void *buf) {
 
     bdh = BDH(((char *)buf) - sizeof(bdhead_t));
     KMP_DEBUG_ASSERT(b->bh.bb.prevfree == 0);
+#if defined(LIBOMP_ENABLE_SHARED_WORKERS_PROVIDER)
+    const bool borrowed = bdh->bh.bb.bthr == nullptr;
+    if (borrowed)
+      borrowed_bget_frees.fetch_add(1, std::memory_order_relaxed);
+#else
+    constexpr bool borrowed = false;
+#endif
 #if BufStats
-    thr->totalloc -= (size_t)bdh->tsize;
+    if (!borrowed)
+      thr->totalloc -= (size_t)bdh->tsize;
     thr->numdrel++; /* Number of direct releases */
     thr->numrel++; /* Increment number of brel() calls */
 #endif /* BufStats */
@@ -2595,6 +2640,12 @@ void *___kmp_fast_allocate(kmp_info_t *this_thr, size_t size KMP_SRC_LOC_DECL) {
     goto alloc_call; // 65 or more cache lines ( > 8KB ), don't use free lists
   }
 
+#if defined(LIBOMP_ENABLE_SHARED_WORKERS_PROVIDER)
+  // Borrowed descriptors are one-shot; do not cache their direct BGET blocks.
+  if (this_thr->th.th_borrowed)
+    goto alloc_call;
+#endif
+
   ptr = this_thr->th.th_free_lists[index].th_free_list_self;
   if (ptr != NULL) {
     // pop the head of no-sync free list
@@ -2641,7 +2692,12 @@ alloc_call:
 
   descr->ptr_allocated = alloc_ptr; // remember allocated pointer
   // we don't need size_allocated
+#if defined(LIBOMP_ENABLE_SHARED_WORKERS_PROVIDER)
+  // Null means the block cannot go on an owner's fast free list.
+  descr->ptr_aligned = this_thr->th.th_borrowed ? nullptr : (void *)this_thr;
+#else
   descr->ptr_aligned = (void *)this_thr; // remember allocating thread
+#endif
   // (it is already saved in bget buffer,
   // but we may want to use another allocator in future)
   descr->size_aligned = size;
@@ -2687,6 +2743,11 @@ void ___kmp_fast_free(kmp_info_t *this_thr, void *ptr KMP_SRC_LOC_DECL) {
   }
 
   alloc_thr = (kmp_info_t *)descr->ptr_aligned; // get thread owning the block
+#if defined(LIBOMP_ENABLE_SHARED_WORKERS_PROVIDER)
+  // Neither the owner nor the thread batching remote frees may be on loan.
+  if (alloc_thr == nullptr || this_thr->th.th_borrowed)
+    goto free_call;
+#endif
   if (alloc_thr == this_thr) {
     // push block to self no-sync free list, linking previous head (LIFO)
     *((void **)ptr) = this_thr->th.th_free_lists[index].th_free_list_self;
