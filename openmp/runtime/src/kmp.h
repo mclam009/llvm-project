@@ -3012,7 +3012,7 @@ typedef struct KMP_ALIGN_CACHE kmp_base_info {
   volatile kmp_uint32 th_spin_here; /* thread-local location for spinning */
   /* while awaiting queuing lock acquire */
 
-  volatile void *th_sleep_loc; // this points at a kmp_flag<T>
+  void *volatile th_sleep_loc; // this points at a kmp_flag<T>
   flag_type th_sleep_loc_type; // enum type of flag stored in th_sleep_loc
 
   ident_t *th_ident;
