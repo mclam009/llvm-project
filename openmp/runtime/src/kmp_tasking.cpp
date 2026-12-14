@@ -3312,7 +3312,13 @@ static inline int __kmp_execute_tasks_template(
       if (thread->th.th_task_team == NULL) {
         break;
       }
+#if KMP_OS_DARWIN && KMP_ARCH_AARCH64
+      // A yield costs about a microsecond when the whole team yields, longer
+      // than a short task, so yield between tasks only if oversubscribed.
+      KMP_YIELD(__kmp_library == library_throughput && KMP_OVERSUBSCRIBED);
+#else
       KMP_YIELD(__kmp_library == library_throughput); // Yield before next task
+#endif
       // If execution of a stolen task results in more tasks being placed on our
       // run queue, reset use_own_tasks
       if (!use_own_tasks && TCR_4(threads_data[tid].td.td_deque_ntasks) != 0) {

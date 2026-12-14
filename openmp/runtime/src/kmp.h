@@ -1349,6 +1349,13 @@ extern kmp_uint64 __kmp_now_nsec();
 #elif KMP_OS_LINUX
 #define KMP_INIT_WAIT 1024U /* initial number of spin-tests   */
 #define KMP_NEXT_WAIT 512U /* susequent number of spin-tests */
+#elif KMP_OS_DARWIN && KMP_ARCH_AARCH64
+// Spin about 12 us on a performance core before the first yield. A lock that a
+// whole team contends for comes round within a few microseconds, and yielding
+// sooner slowed it down; a wait for a thread that the system preempted lasts a
+// scheduling quantum unless the waiting threads yield.
+#define KMP_INIT_WAIT 16384U /* initial number of spin-tests   */
+#define KMP_NEXT_WAIT 512U /* susequent number of spin-tests */
 #elif KMP_OS_DARWIN
 /* TODO: tune for KMP_OS_DARWIN */
 #define KMP_INIT_WAIT 1024U /* initial number of spin-tests   */
