@@ -96,6 +96,12 @@ void __kmp_cleanup(void);
 
 static void __kmp_initialize_info(kmp_info_t *, kmp_team_t *, int tid,
                                   int gtid);
+#if defined(LIBOMP_ENABLE_SHARED_WORKERS_PROVIDER)
+static kmp_info_t *__kmp_allocate_thread_info(kmp_root_t *root,
+                                             kmp_team_t *team, int new_tid,
+                                             int new_gtid);
+static void __kmp_launch_thread_assignment(kmp_info_t *this_thr);
+#endif
 static void __kmp_initialize_team(kmp_team_t *team, int new_nproc,
                                   kmp_internal_control_t *new_icvs,
                                   ident_t *loc);
@@ -111,8 +117,41 @@ static void __kmp_target_init(void);
 #if defined(LIBOMP_ENABLE_SHARED_WORKERS_PROVIDER)
 namespace {
 
+struct shared_worker_member {
+  int saved_gtid;
+  kmp_info_t *thread;
+  kmp_uint64 join_go;
+  bool prepared;
+  bool tls_installed;
+};
+
+struct shared_worker_team {
+  sw_provider_lease lease;
+  uint32_t worker_count;
+  shared_worker_member *members;
+};
+
 sw_provider_team_api shared_workers_team_api = {};
 bool shared_workers_team_api_available = false;
+bool shared_workers_borrow_enabled = false;
+std::atomic<size_t> shared_workers_native_worker_create_count{0};
+
+static shared_worker_team *__kmp_shared_workers_reserve(kmp_root_t *root,
+                                                        kmp_team_t *team,
+                                                        kmp_info_t *master);
+static sw_provider_status
+__kmp_shared_workers_prepare(uint64_t native_id, uint32_t rank, void *context);
+static void __kmp_shared_workers_run(uint64_t native_id, uint32_t rank,
+                                    void *context);
+static void __kmp_shared_workers_restore(uint64_t native_id, uint32_t rank,
+                                         void *context);
+static void __kmp_shared_workers_retire(kmp_info_t *thread);
+
+[[noreturn]] void __kmp_shared_workers_fail(const char *detail) {
+  std::fprintf(stderr, "OMP: shared-workers: %s\n", detail);
+  std::fflush(stderr);
+  std::abort();
+}
 
 [[noreturn]] void __kmp_shared_workers_provider_fail(const char *path,
                                                      const char *detail) {
@@ -145,6 +184,15 @@ void __kmp_shared_workers_provider_initialize() {
   static char *loaded_path = nullptr;
   const char *path =
       __kmp_shared_workers_getenv("PARALLEL_LAB_SHARED_WORKERS_PROVIDER");
+  const char *borrow =
+      __kmp_shared_workers_getenv("PARALLEL_LAB_SHARED_WORKERS_BORROW");
+  if (borrow != nullptr && std::strcmp(borrow, "0") != 0 &&
+      std::strcmp(borrow, "1") != 0)
+    __kmp_shared_workers_provider_fail(
+        path != nullptr ? path : "(unset)",
+        "PARALLEL_LAB_SHARED_WORKERS_BORROW must be 0 or 1");
+  shared_workers_borrow_enabled =
+      borrow != nullptr && std::strcmp(borrow, "1") == 0;
 
   if (loaded_path != nullptr) {
     if (path != nullptr && std::strcmp(path, loaded_path) != 0)
@@ -152,6 +200,9 @@ void __kmp_shared_workers_provider_initialize() {
           path, "provider path changed after runtime initialization");
     return;
   }
+  if (path == nullptr && shared_workers_borrow_enabled)
+    __kmp_shared_workers_provider_fail(
+        "(unset)", "borrowing was requested without a provider path");
   if (path == nullptr)
     return;
   if (path[0] != '/')
@@ -210,6 +261,9 @@ void __kmp_shared_workers_provider_initialize() {
     shared_workers_team_api = team_api;
     shared_workers_team_api_available = true;
   }
+  if (shared_workers_borrow_enabled && !shared_workers_team_api_available)
+    __kmp_shared_workers_provider_fail(
+        path, "borrowing was requested but the provider has no team API");
 
   const size_t path_size = std::strlen(path) + 1;
   loaded_path = static_cast<char *>(std::malloc(path_size));
@@ -225,6 +279,21 @@ void __kmp_shared_workers_provider_initialize() {
 }
 
 } // namespace
+#endif
+
+#if defined(LIBOMP_ENABLE_SHARED_WORKERS_PROVIDER)
+extern "C" {
+KMP_EXPORT size_t __kmp_shared_workers_test_native_worker_creation_count(void) {
+  return shared_workers_native_worker_create_count.load(
+      std::memory_order_relaxed);
+}
+}
+#else
+extern "C" {
+KMP_EXPORT size_t __kmp_shared_workers_test_native_worker_creation_count(void) {
+  return 0;
+}
+}
 #endif
 
 void __kmp_fork_barrier(int gtid, int tid);
@@ -1090,6 +1159,146 @@ static int __kmp_reserve_threads(kmp_root_t *root, kmp_team_t *parent_team,
   return new_nthreads;
 }
 
+namespace {
+#if defined(LIBOMP_ENABLE_SHARED_WORKERS_PROVIDER)
+static void __kmp_shared_workers_retire(kmp_info_t *thread) {
+  KMP_DEBUG_ASSERT(thread);
+
+  thread->th.th_task_team = NULL;
+  thread->th.th_team = NULL;
+  thread->th.th_root = NULL;
+  thread->th.th_dispatch = NULL;
+
+  while (thread->th.th_cg_roots) {
+    kmp_cg_root_t *node = thread->th.th_cg_roots;
+    --node->cg_nthreads;
+    if (node->cg_root == thread) {
+      KMP_DEBUG_ASSERT(node->cg_nthreads == 0);
+      thread->th.th_cg_roots = node->up;
+      __kmp_free(node);
+      continue;
+    }
+    if (node->cg_nthreads == 0)
+      __kmp_free(node);
+    thread->th.th_cg_roots = NULL;
+    break;
+  }
+
+  TCW_4(__kmp_nth, __kmp_nth - 1);
+  __kmp_reap_thread(thread, /*is_root=*/TRUE);
+}
+
+static shared_worker_team *__kmp_shared_workers_reserve(kmp_root_t *root,
+                                                        kmp_team_t *team,
+                                                        kmp_info_t *master) {
+  if (!shared_workers_borrow_enabled || !shared_workers_team_api_available)
+    return nullptr;
+
+  bool supported =
+      team->t.t_nproc > 1 && team->t.t_shared_workers == nullptr &&
+      !KMP_HIDDEN_HELPER_TEAM(team) &&
+      team != root->r.r_hot_team && __kmp_gtid_mode == 2 &&
+      __kmp_hot_teams_max_level == 0 &&
+      master->th.th_current_task->td_icvs.dynamic == FALSE &&
+      master->th.th_current_task->td_icvs.proc_bind == proc_bind_false &&
+      team->t.t_proc_bind == proc_bind_false && !__kmp_display_affinity &&
+      team->t.t_parent == root->r.r_root_team && team->t.t_level == 1 &&
+      team->t.t_active_level == 1 &&
+      __kmp_barrier_gather_pattern[bs_forkjoin_barrier] != bp_dist_bar;
+#if KMP_AFFINITY_SUPPORTED
+  supported = supported &&
+              (__kmp_affinity.type == affinity_default ||
+               __kmp_affinity.type == affinity_none ||
+               __kmp_affinity.type == affinity_disabled) &&
+              __kmp_affinity.num_masks == 0;
+#endif
+#if OMPT_SUPPORT
+  supported = supported && !ompt_enabled.enabled;
+#endif
+#if KMP_STATS_ENABLED
+  supported = false;
+#endif
+  if (!supported) {
+    std::fprintf(stderr,
+                 "OMP: shared-workers borrowed team rejected: unsupported "
+                 "runtime state; using native workers\n");
+    return nullptr;
+  }
+
+  const uint32_t worker_count = team->t.t_nproc - 1;
+  shared_worker_team *context =
+      static_cast<shared_worker_team *>(std::calloc(1, sizeof(*context)));
+  if (context == nullptr) {
+    std::fprintf(stderr, "OMP: shared-workers borrowed team allocation failed; "
+                         "using native workers\n");
+    return nullptr;
+  }
+  context->members = static_cast<shared_worker_member *>(
+      std::calloc(worker_count, sizeof(*context->members)));
+  if (context->members == nullptr) {
+    std::free(context);
+    std::fprintf(stderr, "OMP: shared-workers member allocation failed; "
+                         "using native workers\n");
+    return nullptr;
+  }
+  context->worker_count = worker_count;
+
+  const int first_gtid = TCR_4(__kmp_init_hidden_helper_threads)
+                             ? 1
+                             : __kmp_hidden_helper_threads_num + 1;
+  int gtid = first_gtid;
+  for (uint32_t rank = 0; rank < worker_count; ++rank) {
+    while (gtid < __kmp_threads_capacity && __kmp_threads[gtid] != nullptr)
+      ++gtid;
+    if (gtid >= __kmp_threads_capacity) {
+      for (uint32_t i = 0; i < rank; ++i) {
+        team->t.t_threads[i + 1] = nullptr;
+        __kmp_shared_workers_retire(context->members[i].thread);
+      }
+      std::free(context->members);
+      std::free(context);
+      std::fprintf(stderr,
+                   "OMP: shared-workers borrowed team rejected: no free "
+                   "global thread IDs; using native workers\n");
+      return nullptr;
+    }
+
+    kmp_info_t *thread = __kmp_allocate_thread_info(root, team, rank + 1, gtid);
+    thread->th.th_borrowed = true;
+    context->members[rank].thread = thread;
+    team->t.t_threads[rank + 1] = thread;
+    __kmp_suspend_initialize_thread(thread);
+    ++__kmp_all_nth;
+    ++__kmp_nth;
+    ++gtid;
+  }
+
+  sw_provider_team_callbacks callbacks = {};
+  callbacks.struct_size = sizeof(callbacks);
+  callbacks.prepare = __kmp_shared_workers_prepare;
+  callbacks.run = __kmp_shared_workers_run;
+  callbacks.restore = __kmp_shared_workers_restore;
+  callbacks.context = context;
+  const sw_provider_status status = shared_workers_team_api.reserve_team(
+      nullptr, worker_count, &callbacks, 5000, &context->lease);
+  if (status != SW_STATUS_OK) {
+    for (uint32_t rank = 0; rank < worker_count; ++rank) {
+      team->t.t_threads[rank + 1] = nullptr;
+      __kmp_shared_workers_retire(context->members[rank].thread);
+    }
+    std::free(context->members);
+    std::free(context);
+    std::fprintf(stderr,
+                 "OMP: shared-workers team reservation failed (status=%d); "
+                 "using native workers\n",
+                 status);
+    return nullptr;
+  }
+  return context;
+}
+#endif
+} // namespace
+
 /* Allocate threads from the thread pool and assign them to the new team. We are
    assured that there are enough threads available, because we checked on that
    earlier within critical section forkjoin */
@@ -1148,11 +1357,23 @@ static void __kmp_fork_team_threads(kmp_root_t *root, kmp_team_t *team,
     team->t.t_threads[0] = master_th;
     __kmp_initialize_info(master_th, team, 0, master_gtid);
 
+#if defined(LIBOMP_ENABLE_SHARED_WORKERS_PROVIDER)
+    if (!fork_teams_workers && shared_workers_borrow_enabled)
+      team->t.t_shared_workers =
+          __kmp_shared_workers_reserve(root, team, master_th);
+#endif
+
     /* now, install the worker threads */
     for (i = 1; i < team->t.t_nproc; i++) {
 
       /* fork or reallocate a new thread and install it in team */
-      kmp_info_t *thr = __kmp_allocate_thread(root, team, i);
+      kmp_info_t *thr;
+#if defined(LIBOMP_ENABLE_SHARED_WORKERS_PROVIDER)
+      if (team->t.t_shared_workers != nullptr)
+        thr = team->t.t_threads[i];
+      else
+#endif
+        thr = __kmp_allocate_thread(root, team, i);
       team->t.t_threads[i] = thr;
       KMP_DEBUG_ASSERT(thr);
       KMP_DEBUG_ASSERT(thr->th.th_team == team);
@@ -2435,6 +2656,49 @@ int __kmp_fork_call(ident_t *loc, int gtid,
     __kmp_setup_icv_copy(team, nthreads,
                          &master_th->th.th_current_task->td_icvs, loc);
 
+#if defined(LIBOMP_ENABLE_SHARED_WORKERS_PROVIDER)
+    if (team->t.t_shared_workers != nullptr) {
+      shared_worker_team *context =
+          static_cast<shared_worker_team *>(team->t.t_shared_workers);
+      const sw_provider_status commit_status =
+          shared_workers_team_api.commit_team(context->lease);
+      if (commit_status != SW_STATUS_OK) {
+        sw_provider_status status =
+            shared_workers_team_api.abort_team(context->lease);
+        if (status != SW_STATUS_OK)
+          __kmp_shared_workers_fail("failed to abort a rejected team lease");
+        status = shared_workers_team_api.join_release(context->lease, 5000);
+        if (status != SW_STATUS_OK)
+          __kmp_shared_workers_fail("could not drain a rejected team lease");
+
+        for (int i = 1; i < team->t.t_nproc; ++i) {
+          kmp_info_t *thread = team->t.t_threads[i];
+          team->t.t_threads[i] = nullptr;
+          __kmp_shared_workers_retire(thread);
+        }
+        team->t.t_shared_workers = nullptr;
+        std::free(context->members);
+        std::free(context);
+
+        for (int i = 1; i < team->t.t_nproc; ++i) {
+          kmp_info_t *thread = __kmp_allocate_thread(root, team, i);
+          team->t.t_threads[i] = thread;
+          thread->th.th_teams_microtask = master_th->th.th_teams_microtask;
+          thread->th.th_teams_level = master_th->th.th_teams_level;
+          thread->th.th_teams_size = master_th->th.th_teams_size;
+          for (int b = 0; b < bs_last_barrier; ++b)
+            thread->th.th_bar[b].bb.b_arrived = team->t.t_bar[b].b_arrived;
+        }
+        __kmp_setup_icv_copy(team, nthreads,
+                             &master_th->th.th_current_task->td_icvs, loc);
+        std::fprintf(stderr,
+                     "OMP: shared-workers team commit failed (status=%d); "
+                     "using native workers\n",
+                     commit_status);
+      }
+    }
+#endif
+
 #if OMPT_SUPPORT
     master_th->th.ompt_thread_info.state = ompt_state_work_parallel;
 #endif
@@ -2492,7 +2756,11 @@ int __kmp_fork_call(ident_t *loc, int gtid,
 
     // AC: skip __kmp_internal_fork at teams construct, let only primary
     // threads execute
-    if (ap) {
+    if (ap
+#if defined(LIBOMP_ENABLE_SHARED_WORKERS_PROVIDER)
+        || team->t.t_shared_workers != nullptr
+#endif
+    ) {
       __kmp_internal_fork(loc, gtid, team);
       KF_TRACE(10, ("__kmp_internal_fork : after : root=%p, team=%p, "
                     "master_th=%p, gtid=%d\n",
@@ -4958,6 +5226,10 @@ kmp_info_t *__kmp_allocate_thread(kmp_root_t *root, kmp_team_t *team,
   KF_TRACE(
       10, ("__kmp_allocate_thread: before __kmp_create_worker: %p\n", new_thr));
   __kmp_create_worker(new_gtid, new_thr, __kmp_stksize);
+#if defined(LIBOMP_ENABLE_SHARED_WORKERS_PROVIDER)
+  shared_workers_native_worker_create_count.fetch_add(
+      1, std::memory_order_relaxed);
+#endif
   KF_TRACE(10,
            ("__kmp_allocate_thread: after __kmp_create_worker: %p\n", new_thr));
 
@@ -5005,6 +5277,9 @@ static void __kmp_initialize_team(kmp_team_t *team, int new_nproc,
   KMP_MB();
 
   team->t.t_master_tid = 0; /* not needed */
+#if defined(LIBOMP_ENABLE_SHARED_WORKERS_PROVIDER)
+  team->t.t_shared_workers = nullptr;
+#endif
   /* team->t.t_master_bar;        not needed */
   team->t.t_serialized = new_nproc > 1 ? 0 : 1;
   team->t.t_nproc = new_nproc;
@@ -5902,6 +6177,30 @@ void __kmp_free_team(kmp_root_t *root, kmp_team_t *team, kmp_info_t *master) {
   KMP_DEBUG_ASSERT(team->t.t_nproc <= team->t.t_max_nproc);
   KMP_DEBUG_ASSERT(team->t.t_threads);
 
+  bool borrowed_workers = false;
+#if defined(LIBOMP_ENABLE_SHARED_WORKERS_PROVIDER)
+  shared_worker_team *shared_workers =
+      static_cast<shared_worker_team *>(team->t.t_shared_workers);
+  borrowed_workers = shared_workers != nullptr;
+  if (shared_workers != nullptr) {
+    // The primary has drained the join task team. Release each helper's final
+    // wait before asking the provider to join its callbacks.
+    for (uint32_t i = 0; i < shared_workers->worker_count; ++i) {
+      shared_worker_member &member = shared_workers->members[i];
+      kmp_flag_64<> flag(&member.join_go, member.thread);
+      flag.release();
+    }
+    sw_provider_status status = SW_STATUS_TIMEOUT;
+    for (int attempt = 0; attempt < 12 && status == SW_STATUS_TIMEOUT;
+         ++attempt)
+      status =
+          shared_workers_team_api.join_release(shared_workers->lease, 5000);
+    if (status != SW_STATUS_OK)
+      __kmp_shared_workers_fail(
+          "provider did not restore and release every borrowed worker");
+  }
+#endif
+
   int use_hot_team = team == root->r.r_hot_team;
   int level;
   if (master) {
@@ -5936,7 +6235,7 @@ void __kmp_free_team(kmp_root_t *root, kmp_team_t *team, kmp_info_t *master) {
 
   /* if we are non-hot team, release our threads */
   if (!use_hot_team) {
-    if (__kmp_tasking_mode != tskm_immediate_exec) {
+    if (__kmp_tasking_mode != tskm_immediate_exec && !borrowed_workers) {
       // Wait for threads to reach reapable state
       for (f = 1; f < team->t.t_nproc; ++f) {
         KMP_DEBUG_ASSERT(team->t.t_threads[f]);
@@ -5957,8 +6256,11 @@ void __kmp_free_team(kmp_root_t *root, kmp_team_t *team, kmp_info_t *master) {
           KMP_CPU_PAUSE();
         }
       }
+    }
 
-      // Delete task teams
+    // Borrowed callbacks are quiescent after join_release; their task teams
+    // must be recycled just like a native non-hot team's.
+    if (__kmp_tasking_mode != tskm_immediate_exec) {
       int tt_idx;
       for (tt_idx = 0; tt_idx < 2; ++tt_idx) {
         kmp_task_team_t *task_team = team->t.t_task_team[tt_idx];
@@ -5997,7 +6299,15 @@ void __kmp_free_team(kmp_root_t *root, kmp_team_t *team, kmp_info_t *master) {
         (void)KMP_COMPARE_AND_STORE_ACQ32(
             &(team->t.t_threads[f]->th.th_used_in_team), 1, 2);
       }
+#if defined(LIBOMP_ENABLE_SHARED_WORKERS_PROVIDER)
+      if (borrowed_workers) {
+        __kmp_shared_workers_retire(team->t.t_threads[f]);
+      } else {
+        __kmp_free_thread(team->t.t_threads[f]);
+      }
+#else
       __kmp_free_thread(team->t.t_threads[f]);
+#endif
     }
 
     if (__kmp_barrier_gather_pattern[bs_forkjoin_barrier] == bp_dist_bar) {
@@ -6024,6 +6334,14 @@ void __kmp_free_team(kmp_root_t *root, kmp_team_t *team, kmp_info_t *master) {
     for (f = 1; f < team->t.t_nproc; ++f) {
       team->t.t_threads[f] = NULL;
     }
+
+#if defined(LIBOMP_ENABLE_SHARED_WORKERS_PROVIDER)
+    if (borrowed_workers) {
+      std::free(shared_workers->members);
+      std::free(shared_workers);
+      team->t.t_shared_workers = nullptr;
+    }
+#endif
 
     if (team->t.t_max_nproc > 1 &&
         __kmp_barrier_gather_pattern[bs_forkjoin_barrier] == bp_dist_bar) {
@@ -6532,6 +6850,70 @@ static void __kmp_reap_thread(kmp_info_t *thread, int is_root) {
   KMP_MB();
 
 } // __kmp_reap_thread
+
+#if defined(LIBOMP_ENABLE_SHARED_WORKERS_PROVIDER)
+namespace {
+static shared_worker_member *__kmp_shared_workers_member(void *opaque,
+                                                         uint32_t rank) {
+  shared_worker_team *context = static_cast<shared_worker_team *>(opaque);
+  if (context == nullptr || rank >= context->worker_count)
+    __kmp_shared_workers_fail("provider callback received an invalid rank");
+  return &context->members[rank];
+}
+
+static sw_provider_status
+__kmp_shared_workers_prepare(uint64_t native_id, uint32_t rank,
+                             void *opaque) {
+  (void)native_id;
+  shared_worker_member *member = __kmp_shared_workers_member(opaque, rank);
+  const char *failure = __kmp_shared_workers_getenv(
+      "PARALLEL_LAB_SHARED_WORKERS_TEST_FAIL_PREPARE");
+  if (rank == 0 && failure != nullptr &&
+      std::strcmp(failure, "before-attach") == 0)
+    return SW_STATUS_PREPARE_FAILED;
+  const int gtid = member->thread->th.th_info.ds.ds_gtid;
+  member->saved_gtid = __kmp_gtid_get_specific();
+  if (!__kmp_attach_shared_worker(gtid, member->thread))
+    return SW_STATUS_PREPARE_FAILED;
+  __kmp_gtid_set_specific(gtid);
+  member->tls_installed = true;
+  member->prepared = true;
+  if (rank == 0 && failure != nullptr &&
+      std::strcmp(failure, "after-attach") == 0)
+    return SW_STATUS_PREPARE_FAILED;
+  return SW_STATUS_OK;
+}
+
+static void __kmp_shared_workers_run(uint64_t native_id, uint32_t rank,
+                                     void *opaque) {
+  (void)native_id;
+  shared_worker_member *member = __kmp_shared_workers_member(opaque, rank);
+  if (!member->prepared || !member->tls_installed)
+    __kmp_shared_workers_fail("provider ran an unprepared worker");
+  const int gtid = member->thread->th.th_info.ds.ds_gtid;
+  __kmp_fork_barrier(gtid, KMP_GTID_DNE);
+  __kmp_launch_thread_assignment(member->thread);
+  // A native worker services the join's outstanding tasks in its *next*
+  // fork wait. A one-shot worker needs the same final spin, but no next fork.
+  kmp_flag_64<> flag(&member->join_go, KMP_BARRIER_STATE_BUMP);
+  flag.wait(member->thread, TRUE USE_ITT_BUILD_ARG(NULL));
+}
+
+static void __kmp_shared_workers_restore(uint64_t native_id, uint32_t rank,
+                                         void *opaque) {
+  (void)native_id;
+  shared_worker_member *member = __kmp_shared_workers_member(opaque, rank);
+  if (member->tls_installed) {
+    // The key holds gtid + 1, and NULL for a thread without a gtid. A worker
+    // that was no OpenMP root saved KMP_GTID_DNE: give it back its NULL, not
+    // KMP_GTID_DNE + 1, which Linux's omp_get_thread_num would take for a
+    // gtid of -2 and which would run the key's destructor at thread exit.
+    __kmp_gtid_set_specific(member->saved_gtid >= 0 ? member->saved_gtid : -1);
+    member->tls_installed = false;
+  }
+}
+} // namespace
+#endif
 
 static void __kmp_itthash_clean(kmp_info_t *th) {
 #if USE_ITT_NOTIFY

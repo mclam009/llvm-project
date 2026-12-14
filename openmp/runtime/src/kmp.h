@@ -3022,6 +3022,9 @@ typedef struct KMP_ALIGN_CACHE kmp_base_info {
   /* Tasking-related data for the thread */
   kmp_task_team_t *th_task_team; // Task team struct
   kmp_taskdata_t *th_current_task; // Innermost Task being executed
+#if defined(LIBOMP_ENABLE_SHARED_WORKERS_PROVIDER)
+  bool th_borrowed; // descriptor lives only for one provider assignment
+#endif
   kmp_uint8 th_task_state; // alternating 0/1 for task team identification
   kmp_uint32 th_reap_state; // Non-zero indicates thread is not
   // tasking, thus safe to reap
@@ -3143,6 +3146,9 @@ typedef struct KMP_ALIGN_CACHE kmp_base_team {
   kmp_team_p *t_next_pool; // next free team in the team pool
   kmp_disp_t *t_dispatch; // thread's dispatch data
   kmp_task_team_t *t_task_team[2]; // Task team struct; switch between 2
+#if defined(LIBOMP_ENABLE_SHARED_WORKERS_PROVIDER)
+  void *t_shared_workers; // provider-owned helper descriptors for one region
+#endif
   kmp_proc_bind_t t_proc_bind; // bind type for par region
   int t_primary_task_state; // primary thread's task state saved
 #if USE_ITT_BUILD
@@ -3967,6 +3973,9 @@ extern int __kmp_futex_determine_capable(void);
 
 extern void __kmp_gtid_set_specific(int gtid);
 extern int __kmp_gtid_get_specific(void);
+#if defined(LIBOMP_ENABLE_SHARED_WORKERS_PROVIDER)
+extern int __kmp_attach_shared_worker(int gtid, kmp_info_t *th);
+#endif
 
 extern double __kmp_read_cpu_time(void);
 
