@@ -3033,6 +3033,9 @@ typedef struct KMP_ALIGN_CACHE kmp_base_info {
   std::atomic<kmp_uint32> th_used_in_team; // Flag indicating use in team
   // 0 = not used in team; 1 = used in team;
   // 2 = transitioning to not used in team; 3 = transitioning to used in team
+  // The sleep location of the wait while th_used_in_team is 0; a sleep bit in
+  // th_used_in_team would change its states.
+  std::atomic<bool> th_used_in_team_sleep;
   struct cons_header *th_cons; // used for consistency check
 #if KMP_USE_HIER_SCHED
   // used for hierarchical scheduling

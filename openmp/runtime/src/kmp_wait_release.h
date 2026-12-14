@@ -832,6 +832,8 @@ public:
       : kmp_flag_atomic<kmp_uint32, flag32, Sleepable>(p, thr) {}
   kmp_flag_32(std::atomic<kmp_uint32> *p, kmp_uint32 c)
       : kmp_flag_atomic<kmp_uint32, flag32, Sleepable>(p, c) {}
+  kmp_flag_32(std::atomic<kmp_uint32> *p, kmp_uint32 c, std::atomic<bool> *loc)
+      : kmp_flag_atomic<kmp_uint32, flag32, Sleepable>(p, c, loc) {}
   void suspend(int th_gtid) { __kmp_suspend_32(th_gtid, this); }
 #if KMP_HAVE_MWAIT || KMP_HAVE_UMWAIT
   void mwait(int th_gtid) { __kmp_mwait_32(th_gtid, this); }

@@ -477,6 +477,7 @@ void __kmp_suspend_oncore(int th_gtid, kmp_flag_oncore *flag) {
 }
 
 template void __kmp_suspend_32<false, false>(int, kmp_flag_32<false, false> *);
+template void __kmp_suspend_32<false, true>(int, kmp_flag_32<false, true> *);
 template void __kmp_suspend_64<false, true>(int, kmp_flag_64<false, true> *);
 template void __kmp_suspend_64<true, false>(int, kmp_flag_64<true, false> *);
 template void

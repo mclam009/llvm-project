@@ -4643,6 +4643,7 @@ kmp_info_t *__kmp_allocate_thread(kmp_root_t *root, kmp_team_t *team,
 
   TCW_PTR(new_thr->th.th_sleep_loc, NULL);
   new_thr->th.th_sleep_loc_type = flag_unset;
+  new_thr->th.th_used_in_team_sleep = false;
 
   new_thr->th.th_spin_here = FALSE;
   new_thr->th.th_next_waiting = 0;
