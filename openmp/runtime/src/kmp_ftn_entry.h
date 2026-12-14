@@ -1554,28 +1554,34 @@ const char *FTN_STDCALL KMP_EXPAND_NAME(FTN_GET_UID_FROM_DEVICE)(int device_num)
     KMP_WEAK_ATTRIBUTE_EXTERNAL;
 const char *FTN_STDCALL
 KMP_EXPAND_NAME(FTN_GET_UID_FROM_DEVICE)(int device_num) {
-#if KMP_OS_DARWIN || KMP_OS_WASI || defined(KMP_STUB)
-  return nullptr;
-#else
+  // A libomp for Darwin built without libomptarget does not look for it; with
+  // it, KMP_DLSYM_NEXT must reach a libomptarget that libomp does not link.
+#if !(KMP_OS_DARWIN && !ENABLE_LIBOMPTARGET) && !KMP_OS_WASI &&                \
+    !defined(KMP_STUB)
   const char *(*fptr)(int);
   if ((*(void **)(&fptr) = KMP_DLSYM_NEXT("omp_get_uid_from_device")))
     return (*fptr)(device_num);
-  // Returns the same string as used by libomptarget
-  return "HOST";
 #endif
+  // Without libomptarget the host is the only device; "HOST" is the UID that
+  // libomptarget gives it.
+  if (device_num == -1 || // omp_initial_device, see definition in omp.h
+      device_num == KMP_EXPAND_NAME(FTN_GET_INITIAL_DEVICE)())
+    return "HOST";
+  return nullptr;
 }
 int FTN_STDCALL KMP_EXPAND_NAME(FTN_GET_DEVICE_FROM_UID)(const char *device_uid)
     KMP_WEAK_ATTRIBUTE_EXTERNAL;
 int FTN_STDCALL
 KMP_EXPAND_NAME(FTN_GET_DEVICE_FROM_UID)(const char *device_uid) {
-#if KMP_OS_DARWIN || KMP_OS_WASI || defined(KMP_STUB)
-  return -2; // omp_invalid_device, see definition in omp.h
-#else
+#if !(KMP_OS_DARWIN && !ENABLE_LIBOMPTARGET) && !KMP_OS_WASI &&                \
+    !defined(KMP_STUB)
   int (*fptr)(const char *);
   if ((*(void **)(&fptr) = KMP_DLSYM_NEXT("omp_get_device_from_uid")))
     return (*fptr)(device_uid);
-  return KMP_EXPAND_NAME(FTN_GET_INITIAL_DEVICE)();
 #endif
+  if (device_uid && strcmp(device_uid, "HOST") == 0)
+    return KMP_EXPAND_NAME(FTN_GET_INITIAL_DEVICE)();
+  return -2; // omp_invalid_device, see definition in omp.h
 }
 
 // Compiler will ensure that this is only called from host in sequential region

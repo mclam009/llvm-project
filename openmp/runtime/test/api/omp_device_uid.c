@@ -56,6 +56,29 @@ int test_omp_device_uid(int device_num) {
   return success;
 }
 
+// The host has a UID with or without libomptarget; invalid devices and
+// unknown UIDs do not.
+int test_omp_host_and_invalid_uids(void) {
+  const char *host_uid = omp_get_uid_from_device(omp_initial_device);
+  if (host_uid == NULL ||
+      omp_get_device_from_uid(host_uid) != omp_get_initial_device()) {
+    printf("FAIL for omp_initial_device: UID %s\n",
+           host_uid ? host_uid : "(null)");
+    return 0;
+  }
+  if (omp_get_uid_from_device(omp_invalid_device) != NULL) {
+    printf("FAIL: omp_invalid_device has a UID\n");
+    return 0;
+  }
+  if (omp_get_device_from_uid(NULL) != omp_invalid_device ||
+      omp_get_device_from_uid("") != omp_invalid_device ||
+      omp_get_device_from_uid("not a device UID") != omp_invalid_device) {
+    printf("FAIL: an unknown UID maps to a device\n");
+    return 0;
+  }
+  return 1;
+}
+
 int main() {
   int num_devices = omp_get_num_devices();
   int num_failed = 0;
@@ -66,6 +89,8 @@ int main() {
       num_failed++;
     }
   }
+  if (!test_omp_host_and_invalid_uids())
+    num_failed++;
   if (num_failed) {
     printf("FAIL\n");
     return 1;
