@@ -4361,9 +4361,21 @@ void __kmpc_doacross_wait(ident_t *loc, int gtid, const kmp_int64 *vec) {
   shft = iter_number % 32; // use 32-bit granularity
   iter_number >>= 5; // divided by 32
   flag = 1 << shft;
+#if KMP_OS_DARWIN && KMP_ARCH_AARCH64
+  // Yielding on every poll costs about a microsecond per poll when a team
+  // waits together, so spin first as the wait for an ordered region does.
+  kmp_uint32 spins;
+  kmp_uint64 time;
+  KMP_INIT_YIELD(spins);
+  KMP_INIT_BACKOFF(time);
+  while ((flag & pr_buf->th_doacross_flags[iter_number]) == 0) {
+    KMP_YIELD_OVERSUB_ELSE_SPIN(spins, time);
+  }
+#else
   while ((flag & pr_buf->th_doacross_flags[iter_number]) == 0) {
     KMP_YIELD(TRUE);
   }
+#endif
   KMP_MB();
 #if OMPT_SUPPORT && OMPT_OPTIONAL
   if (ompt_enabled.ompt_callback_dependences) {

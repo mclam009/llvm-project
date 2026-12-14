@@ -570,7 +570,23 @@ final_spin=FALSE)
 
     // If we are oversubscribed, or have waited a bit (and
     // KMP_LIBRARY=throughput), then yield
+#if KMP_OS_DARWIN && KMP_ARCH_AARCH64
+    // On macOS a yield lowers the priority of the thread until it runs again,
+    // so that it waits behind every runnable thread, background work too.
+    // While a blocktime keeps the thread polling, yield only if oversubscribed,
+    // unless KMP_USE_YIELD says otherwise; with a blocktime of 0 it polls only
+    // while tasks may come or if the wait cannot sleep, and yields after a
+    // long spin.
+    if (Sleepable && !__kmp_use_yield_exp_set &&
+        (__kmp_dflt_blocktime == KMP_MAX_BLOCKTIME ||
+         this_thr->th.th_team_bt_intervals != 0)) {
+      KMP_YIELD_OVERSUB();
+    } else {
+      KMP_YIELD_OVERSUB_ELSE_SPIN(spins, time);
+    }
+#else
     KMP_YIELD_OVERSUB_ELSE_SPIN(spins, time);
+#endif
 
 #if KMP_STATS_ENABLED
     // Check if thread has been signalled to idle state
