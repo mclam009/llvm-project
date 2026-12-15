@@ -173,7 +173,10 @@ int __kmp_abort_delay = 0;
 #if (KMP_OS_LINUX || KMP_OS_AIX || KMP_OS_SOLARIS) && defined(KMP_TDATA_GTID)
 int __kmp_gtid_mode = 3; /* use __declspec(thread) TLS to store gtid */
 int __kmp_adjust_gtid_mode = FALSE;
-#elif KMP_OS_WINDOWS
+#elif KMP_OS_WINDOWS || KMP_OS_DARWIN
+// Darwin has no KMP_TDATA_GTID. The search of the threads' stacks (mode 1)
+// races with root threads that exit: it can read a thread's structure after
+// __kmp_reap_thread freed it, and return a gtid that is not the caller's.
 int __kmp_gtid_mode = 2; /* use TLS functions to store gtid */
 int __kmp_adjust_gtid_mode = FALSE;
 #else
