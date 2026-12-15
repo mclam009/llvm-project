@@ -4548,7 +4548,7 @@ typedef enum kmp_pause_status_t {
   kmp_not_paused = 0, // status is not paused, or, requesting resume
   kmp_soft_paused = 1, // status is soft-paused, or, requesting soft pause
   kmp_hard_paused = 2, // status is hard-paused, or, requesting hard pause
-  kmp_stop_tool_paused = 3 // requesting stop_tool pause
+  kmp_stop_tool_paused = 3 // hard-paused with the tool stopped, or requesting it
 } kmp_pause_status_t;
 
 // This stores the pause state of the runtime
@@ -4557,11 +4557,15 @@ extern int __kmpc_pause_resource(kmp_pause_status_t level);
 extern int __kmp_pause_resource(kmp_pause_status_t level);
 // Soft resume sets __kmp_pause_status, and wakes up all threads.
 extern void __kmp_resume_if_soft_paused();
+static inline bool __kmp_is_hard_paused() {
+  return __kmp_pause_status == kmp_hard_paused ||
+         __kmp_pause_status == kmp_stop_tool_paused;
+}
 // Hard resume simply resets the status to not paused. Library will appear to
 // be uninitialized after hard pause. Let OMP constructs trigger required
 // initializations.
 static inline void __kmp_resume_if_hard_paused() {
-  if (__kmp_pause_status == kmp_hard_paused) {
+  if (__kmp_is_hard_paused()) {
     __kmp_pause_status = kmp_not_paused;
   }
 }

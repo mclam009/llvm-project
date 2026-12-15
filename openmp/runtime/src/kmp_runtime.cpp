@@ -6312,8 +6312,25 @@ static void __kmp_itthash_clean(kmp_info_t *th) {
 #endif
 }
 
-static void __kmp_internal_end(void) {
+#if OMPT_SUPPORT
+// Pausing still has live callbacks; Paused is published only after cleanup.
+// Only the owner of initz_lock may finalize, or begin a new runtime lifetime.
+enum class ToolState { Active, Pausing, Paused, Finalized };
+static std::atomic<ToolState> __kmp_tool_state{ToolState::Active};
+
+static void __kmp_finalize_tool_locked() {
+  if (__kmp_tool_state.exchange(ToolState::Finalized) != ToolState::Finalized)
+    ompt_fini();
+}
+#endif
+
+static void __kmp_internal_end(bool keep_tool) {
   int i;
+
+#if OMPT_SUPPORT
+  if (keep_tool && __kmp_tool_state != ToolState::Finalized)
+    __kmp_tool_state = ToolState::Pausing;
+#endif
 
   /* First, unregister the library */
   __kmp_unregister_library();
@@ -6438,7 +6455,10 @@ static void __kmp_internal_end(void) {
 
   __kmp_cleanup();
 #if OMPT_SUPPORT
-  ompt_fini();
+  auto state = ToolState::Pausing;
+  if (!keep_tool ||
+      !__kmp_tool_state.compare_exchange_strong(state, ToolState::Paused))
+    __kmp_finalize_tool_locked();
 #endif
 }
 
@@ -6456,7 +6476,25 @@ void __kmp_internal_end_library(int gtid_req) {
   }
   if (TCR_4(__kmp_global.g.g_done) || !__kmp_init_serial) {
     KA_TRACE(10, ("__kmp_internal_end_library: already finished\n"));
+#if OMPT_SUPPORT
+    // g_done wakes workers *before* they deliver thread_end. Do not wait on
+    // the lock held by the thread joining them: cancel an in-flight pause's
+    // request to keep the tool and let the shutdown owner finalize it.
+    auto state = ToolState::Pausing;
+    if (__kmp_tool_state.compare_exchange_strong(state, ToolState::Active) ||
+        state != ToolState::Paused)
+      return;
+    __kmp_acquire_bootstrap_lock(&__kmp_initz_lock);
+    if (__kmp_tool_state == ToolState::Paused)
+      __kmp_finalize_tool_locked();
+    bool finished = TCR_4(__kmp_global.g.g_done) || !__kmp_init_serial;
+    __kmp_release_bootstrap_lock(&__kmp_initz_lock);
+    if (finished)
+      return;
+    // Serial reinitialization won the lock: shut down that runtime below.
+#else
     return;
+#endif
   }
 
   // If hidden helper team has been initialized, we need to deinit it
@@ -6531,6 +6569,10 @@ void __kmp_internal_end_library(int gtid_req) {
     return;
   }
   if (TCR_4(__kmp_global.g.g_done) || !__kmp_init_serial) {
+#if OMPT_SUPPORT
+    if (__kmp_tool_state == ToolState::Paused)
+      __kmp_finalize_tool_locked();
+#endif
     __kmp_release_bootstrap_lock(&__kmp_initz_lock);
     return;
   }
@@ -6543,7 +6585,7 @@ void __kmp_internal_end_library(int gtid_req) {
   __kmp_acquire_bootstrap_lock(&__kmp_forkjoin_lock);
 
   /* now we can safely conduct the actual termination */
-  __kmp_internal_end();
+  __kmp_internal_end(/*keep_tool=*/false);
 
   __kmp_release_bootstrap_lock(&__kmp_forkjoin_lock);
   __kmp_release_bootstrap_lock(&__kmp_initz_lock);
@@ -6641,7 +6683,7 @@ void __kmp_internal_end_thread(int gtid_req) {
     }
   }
 #if KMP_DYNAMIC_LIB
-  if (__kmp_pause_status != kmp_hard_paused)
+  if (!__kmp_is_hard_paused())
   // AC: lets not shutdown the dynamic library at the exit of uber thread,
   // because we will better shutdown later in the library destructor.
   {
@@ -6686,7 +6728,7 @@ void __kmp_internal_end_thread(int gtid_req) {
 
   /* now we can safely conduct the actual termination */
 
-  __kmp_internal_end();
+  __kmp_internal_end(/*keep_tool=*/__kmp_pause_status == kmp_hard_paused);
 
   __kmp_release_bootstrap_lock(&__kmp_forkjoin_lock);
   __kmp_release_bootstrap_lock(&__kmp_initz_lock);
@@ -7094,6 +7136,8 @@ static void __kmp_do_serial_initialize(void) {
   KMP_DEBUG_ASSERT(sizeof(kmp_intptr_t) == sizeof(void *));
 
 #if OMPT_SUPPORT
+  if (__kmp_tool_state == ToolState::Paused)
+    __kmp_tool_state = ToolState::Active;
   ompt_pre_init();
 #endif
 #if OMPD_SUPPORT
@@ -9082,9 +9126,10 @@ kmp_int32 __kmp_get_reduce_method(void) {
 void __kmp_soft_pause() { __kmp_pause_status = kmp_soft_paused; }
 
 // Hard pause shuts down the runtime completely.  Resume happens naturally when
-// OpenMP is used subsequently.
-void __kmp_hard_pause() {
-  __kmp_pause_status = kmp_hard_paused;
+// OpenMP is used subsequently.  The OMPT interface stays up, unless level is
+// kmp_stop_tool_paused.
+void __kmp_hard_pause(kmp_pause_status_t level) {
+  __kmp_pause_status = level;
   __kmp_internal_end_thread(-1);
 }
 
@@ -9127,7 +9172,7 @@ int __kmp_pause_resource(kmp_pause_status_t level) {
       return 1;
     } else {
       KMP_DEBUG_ASSERT(__kmp_pause_status == kmp_soft_paused ||
-                       __kmp_pause_status == kmp_hard_paused);
+                       __kmp_is_hard_paused());
       __kmp_pause_status = kmp_not_paused;
       return 0;
     }
@@ -9145,7 +9190,7 @@ int __kmp_pause_resource(kmp_pause_status_t level) {
       // error message about already being paused
       return 1;
     } else {
-      __kmp_hard_pause();
+      __kmp_hard_pause(level);
       return 0;
     }
   } else {
