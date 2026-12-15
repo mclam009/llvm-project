@@ -1,5 +1,10 @@
 // clang-format off
 // RUN: %libomp-cxx-compile-and-run | %sort-threads | FileCheck %s
+// Find the gtid through the thread-specific-data key, as macOS and Windows do:
+// POSIX clears the key before its destructor unregisters the exiting threads
+// t1 and t2, and the callbacks of the end of their initial tasks need the
+// runtime to find them.
+// RUN: env KMP_GTID_MODE=2 %libomp-run | %sort-threads | FileCheck %s
 // REQUIRES: ompt
 // clang-format on
 
