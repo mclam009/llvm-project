@@ -56,6 +56,7 @@ namespace std
 #    include <__atomic/atomic.h>
 #    include <__atomic/memory_order.h>
 #    include <__cstddef/ptrdiff_t.h>
+#    include <__debug_utils/sanitizers.h>
 #    include <__memory/unique_ptr.h>
 #    include <__utility/move.h>
 #    include <cstdint>
@@ -131,14 +132,20 @@ public:
         __update <= __expected_, "update is greater than the expected count for the current barrier phase");
 
     auto const __old_phase = __phase_.load(memory_order_relaxed);
-    for (; __update; --__update)
+    for (; __update; --__update) {
+      // Every arrival happens before the completion step ([thread.barrier.class]), but the arrival algorithm runs
+      // in the dylib, which ThreadSanitizer does not see. The completion step's edge to the waiters is the release
+      // store and the acquire wait on __phase_ below.
+      std::__annotate_tsan_release(this);
       if (__arrive_barrier_algorithm_base(__base_.get(), __old_phase)) {
+        std::__annotate_tsan_acquire(this);
         __completion_();
         __expected_ += __expected_adjustment_.load(memory_order_relaxed);
         __expected_adjustment_.store(0, memory_order_relaxed);
         __phase_.store(__old_phase + 2, memory_order_release);
         __phase_.notify_all();
       }
+    }
     return __old_phase;
   }
   _LIBCPP_HIDE_FROM_ABI void wait(arrival_token&& __old_phase) const {
