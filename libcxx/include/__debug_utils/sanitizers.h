@@ -55,7 +55,43 @@ __sanitizer_verify_double_ended_contiguous_container(const void*, const void*, c
 
 #endif // _LIBCPP_ENABLE_ASAN_CONTAINER_CHECKS
 
+// ThreadSanitizer only sees synchronization that runs in instrumented code. Where libc++ synchronizes inside the
+// dylib, which is not instrumented, the inline code that calls it annotates the happens-before edges that the
+// standard promises.
+#if __has_feature(thread_sanitizer)
+#  define _LIBCPP_HAS_TSAN_ANNOTATIONS 1
+#else
+#  define _LIBCPP_HAS_TSAN_ANNOTATIONS 0
+#endif
+
+#if _LIBCPP_HAS_TSAN_ANNOTATIONS
+
+extern "C" {
+_LIBCPP_EXPORTED_FROM_ABI void __tsan_acquire(void*);
+_LIBCPP_EXPORTED_FROM_ABI void __tsan_release(void*);
+}
+
+#endif // _LIBCPP_HAS_TSAN_ANNOTATIONS
+
 _LIBCPP_BEGIN_NAMESPACE_STD
+
+// Everything that the calling thread did before __annotate_tsan_release(__addr) happens before what any thread does
+// after a later __annotate_tsan_acquire(__addr). Both are no-ops without ThreadSanitizer.
+inline _LIBCPP_HIDE_FROM_ABI void __annotate_tsan_release(void* __addr) _NOEXCEPT {
+#if _LIBCPP_HAS_TSAN_ANNOTATIONS
+  ::__tsan_release(__addr);
+#else
+  (void)__addr;
+#endif
+}
+
+inline _LIBCPP_HIDE_FROM_ABI void __annotate_tsan_acquire(void* __addr) _NOEXCEPT {
+#if _LIBCPP_HAS_TSAN_ANNOTATIONS
+  ::__tsan_acquire(__addr);
+#else
+  (void)__addr;
+#endif
+}
 
 // ASan choices
 #if _LIBCPP_ENABLE_ASAN_CONTAINER_CHECKS
