@@ -6881,6 +6881,10 @@ __kmp_shared_workers_prepare(uint64_t native_id, uint32_t rank,
   if (rank == 0 && failure != nullptr &&
       std::strcmp(failure, "after-attach") == 0)
     return SW_STATUS_PREPARE_FAILED;
+  if (failure != nullptr &&
+      std::strcmp(failure, "after-last-attach") == 0 &&
+      rank + 1 == static_cast<shared_worker_team *>(opaque)->worker_count)
+    return SW_STATUS_PREPARE_FAILED;
   return SW_STATUS_OK;
 }
 
