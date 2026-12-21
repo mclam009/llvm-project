@@ -14,7 +14,7 @@
 
 // CHECK: clang-offload-bundler{{.*}} -type=o
 // CHECK-SAME: -targets={{.*}}hip-amdgcn-amd-amdhsa-unknown-gfx1100,hip-amdgcn-amd-amdhsa-unknown-gfx1101
-// CHECK-SAME: --compress --verbose --compression-level=9
+// CHECK-SAME: --compress --compression-level=9 --verbose
 // CHECK: Compressed bundle format
 
 // Test uncompress of bundled bitcode.

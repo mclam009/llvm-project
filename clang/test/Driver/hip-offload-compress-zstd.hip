@@ -14,7 +14,7 @@
 
 // CHECK: clang-offload-bundler{{.*}} -type=o
 // CHECK-SAME: -targets={{.*}}hip-amdgcn-amd-amdhsa-unknown-gfx1100,hip-amdgcn-amd-amdhsa-unknown-gfx1101
-// CHECK-SAME: --compress --verbose --compression-level=9
+// CHECK-SAME: --compress --compression-level=9 --verbose
 // CHECK: Compressed bundle format
 
 // Test uncompress of bundled bitcode.
@@ -53,4 +53,5 @@
 // RUN:   -o %t.bc \
 // RUN: 2>&1 | FileCheck %s --check-prefix=NEWDRIVER
 
-// NEWDRIVER: clang-linker-wrapper{{.*}}"--compress" "--verbose" "--compression-level=9"
+// NEWDRIVER: clang-linker-wrapper{{.*}}"--wrapper-verbose"
+// NEWDRIVER-SAME: "--compress" "--compression-level=9"
