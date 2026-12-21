@@ -171,6 +171,14 @@
 
 // CHK-NEW-DRIVER: clang-linker-wrapper{{.*}}"--host-triple=powerpc64le-unknown-linux"{{.*}}--{{.*}}"-lomp"{{.*}}"-lomptarget"
 
+/// Check that driver -v uses wrapper verbosity without forwarding --verbose.
+// RUN:   %clang -### -v --target=powerpc64le-linux -fopenmp=libomp \
+// RUN:     -fopenmp-targets=powerpc64le-ibm-linux-gnu %s 2>&1 \
+// RUN:   | FileCheck -check-prefix=CHK-NEW-DRIVER-VERBOSE \
+// RUN:       --implicit-check-not=--verbose %s
+
+// CHK-NEW-DRIVER-VERBOSE: clang-linker-wrapper{{.*}}"--wrapper-verbose"
+
 /// Check arguments to the linker wrapper
 // RUN:   %clang -### --target=powerpc64le-linux -fopenmp=libomp -fopenmp-targets=powerpc64le-ibm-linux-gnu -g %s 2>&1 \
 // RUN:   | FileCheck -check-prefix=CHK-NEW-DRIVER-DEBUG %s
