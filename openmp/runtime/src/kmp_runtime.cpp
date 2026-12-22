@@ -7257,6 +7257,10 @@ void __kmp_internal_end_thread(int gtid_req) {
         KA_TRACE(10, ("__kmp_internal_end_thread: unregistering sibling T#%d\n",
                       gtid));
         __kmp_unregister_root_current_thread(gtid);
+        if (gtid_req < 0) {
+          // A hard pause returns to its caller, unlike the TLS destructor.
+          __kmp_gtid_set_specific(-1);
+        }
       }
     } else {
       /* just a worker thread, let's leave */
