@@ -9721,6 +9721,10 @@ void __kmp_soft_pause() { __kmp_pause_status = kmp_soft_paused; }
 void __kmp_hard_pause() {
   __kmp_pause_status = kmp_hard_paused;
   __kmp_internal_end_thread(-1);
+  // The status only steers the shutdown above. Other roots may keep the runtime
+  // running, and an API call may start it again without a parallel region, so
+  // __kmp_parallel_initialize cannot be relied on to clear it.
+  __kmp_pause_status = kmp_not_paused;
 }
 
 // Soft resume sets __kmp_pause_status, and wakes up all threads.
