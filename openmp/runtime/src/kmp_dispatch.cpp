@@ -565,8 +565,7 @@ void __kmp_dispatch_init_algorithm(ident_t *loc, int gtid,
         pr->u.p.ub = init; // mark there is no iterations to work on
       }
       pr->u.p.parm2 = ntc; // save number of chunks
-      // parm3 is the number of times to attempt stealing which is
-      // nproc (just a heuristics, could be optimized later on).
+      // Try at most nproc - 1 victims. A zero limit disables stealing.
       pr->u.p.parm3 = nproc;
       pr->u.p.parm4 = (id + 1) % nproc; // remember neighbour tid
       break;
@@ -1398,7 +1397,7 @@ int __kmp_dispatch_next_algorithm(int gtid,
                   __kmp_dispatch_num_buffers; // current loop index
         // note: victim thread can potentially execute another loop
         KMP_ATOMIC_ST_REL(&pr->steal_flag, THIEF); // mark self buffer inactive
-        while ((!status) && (while_limit != ++while_index)) {
+        while (!status && ++while_index < while_limit) {
           dispatch_private_info_template<T> *v;
           T remaining;
           T victimId = pr->u.p.parm4;
@@ -1414,7 +1413,7 @@ int __kmp_dispatch_next_algorithm(int gtid,
             KMP_DEBUG_ASSERT(v);
           }
           if (v == pr || KMP_ATOMIC_LD_RLX(&v->steal_flag) == THIEF) {
-            continue; // try once more (nproc attempts in total)
+            continue;
           }
           if (KMP_ATOMIC_LD_RLX(&v->steal_flag) == UNUSED) {
             kmp_uint32 old = UNUSED;
@@ -1541,7 +1540,7 @@ int __kmp_dispatch_next_algorithm(int gtid,
                   __kmp_dispatch_num_buffers; // current loop index
         // note: victim thread can potentially execute another loop
         KMP_ATOMIC_ST_REL(&pr->steal_flag, THIEF); // mark self buffer inactive
-        while ((!status) && (while_limit != ++while_index)) {
+        while (!status && ++while_index < while_limit) {
           dispatch_private_info_template<T> *v;
           T remaining;
           T victimId = pr->u.p.parm4;
@@ -1557,7 +1556,7 @@ int __kmp_dispatch_next_algorithm(int gtid,
             KMP_DEBUG_ASSERT(v);
           }
           if (v == pr || KMP_ATOMIC_LD_RLX(&v->steal_flag) == THIEF) {
-            continue; // try once more (nproc attempts in total)
+            continue;
           }
           if (KMP_ATOMIC_LD_RLX(&v->steal_flag) == UNUSED) {
             kmp_uint32 old = UNUSED;
@@ -1671,8 +1670,13 @@ int __kmp_dispatch_next_algorithm(int gtid,
       // keep track of done chunks for possible early exit from stealing
       // TODO: count executed chunks locally with rare update of shared location
       // test_then_inc<ST>((volatile ST *)&sh->u.s.iteration);
-      if ((last = (limit >= trip)) != 0)
+      if ((last = (limit >= trip)) != 0) {
         limit = trip;
+        // Clang copies lastprivate out after dispatch ends. This chunk
+        // exhausts our range; stealing earlier work on the next call would
+        // overwrite both the last-chunk flag and the private value.
+        pr->u.p.parm3 = 0;
+      }
       if (p_st != NULL)
         *p_st = incr;
 
