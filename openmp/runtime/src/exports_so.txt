@@ -52,6 +52,8 @@ VERSION {
         ___kmp_free;
         __kmp_thread_pool;
         __kmp_shared_workers_test_native_worker_creation_count;
+        __kmp_shared_workers_test_take_attempt;
+        __kmp_shared_workers_test_root_generation;
         __kmp_shared_workers_test_borrowed_bget_allocation_count;
         __kmp_shared_workers_test_borrowed_bget_free_count;
 

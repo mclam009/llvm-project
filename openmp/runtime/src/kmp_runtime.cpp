@@ -121,6 +121,7 @@ struct shared_worker_member {
   int saved_gtid;
   kmp_info_t *thread;
   kmp_uint64 join_go;
+  const char *injected_failure;
   bool prepared;
   bool tls_installed;
 };
@@ -135,6 +136,8 @@ sw_provider_team_api shared_workers_team_api = {};
 bool shared_workers_team_api_available = false;
 bool shared_workers_borrow_enabled = false;
 std::atomic<size_t> shared_workers_native_worker_create_count{0};
+thread_local const char *shared_workers_attempt = "none";
+thread_local size_t shared_workers_root_generation = 0;
 
 static shared_worker_team *__kmp_shared_workers_reserve(kmp_root_t *root,
                                                         kmp_team_t *team,
@@ -283,6 +286,18 @@ void __kmp_shared_workers_provider_initialize() {
 
 #if defined(LIBOMP_ENABLE_SHARED_WORKERS_PROVIDER)
 extern "C" {
+// Return only this primary's most recent attempt, never a concurrent root's.
+KMP_EXPORT const char *__kmp_shared_workers_test_take_attempt(void) {
+  const char *result = shared_workers_attempt;
+  shared_workers_attempt = "none";
+  return result;
+}
+
+// Do not register a thread or repair missing TLS while observing teardown.
+KMP_EXPORT size_t __kmp_shared_workers_test_root_generation(void) {
+  return __kmp_gtid_get_specific() < 0 ? 0 : shared_workers_root_generation;
+}
+
 KMP_EXPORT size_t __kmp_shared_workers_test_native_worker_creation_count(void) {
   return shared_workers_native_worker_create_count.load(
       std::memory_order_relaxed);
@@ -290,6 +305,12 @@ KMP_EXPORT size_t __kmp_shared_workers_test_native_worker_creation_count(void) {
 }
 #else
 extern "C" {
+KMP_EXPORT const char *__kmp_shared_workers_test_take_attempt(void) {
+  return "none";
+}
+
+KMP_EXPORT size_t __kmp_shared_workers_test_root_generation(void) { return 0; }
+
 KMP_EXPORT size_t __kmp_shared_workers_test_native_worker_creation_count(void) {
   return 0;
 }
@@ -1194,10 +1215,11 @@ static shared_worker_team *__kmp_shared_workers_reserve(kmp_root_t *root,
   if (!shared_workers_borrow_enabled || !shared_workers_team_api_available)
     return nullptr;
 
+  shared_workers_attempt = "unsupported";
   bool supported =
       team->t.t_nproc > 1 && team->t.t_shared_workers == nullptr &&
       !KMP_HIDDEN_HELPER_TEAM(team) &&
-      team != root->r.r_hot_team && __kmp_gtid_mode == 2 &&
+      team != root->r.r_hot_team &&
       __kmp_hot_teams_max_level == 0 &&
       master->th.th_current_task->td_icvs.dynamic == FALSE &&
       master->th.th_current_task->td_icvs.proc_bind == proc_bind_false &&
@@ -1218,7 +1240,11 @@ static shared_worker_team *__kmp_shared_workers_reserve(kmp_root_t *root,
 #if KMP_STATS_ENABLED
   supported = false;
 #endif
-  if (!supported) {
+  if (!supported || __kmp_gtid_mode != 2) {
+    if (supported && __kmp_gtid_mode == 1)
+      shared_workers_attempt = "gtid-stack";
+    if (supported && __kmp_gtid_mode == 3)
+      shared_workers_attempt = "gtid-tls";
     std::fprintf(stderr,
                  "OMP: shared-workers borrowed team rejected: unsupported "
                  "runtime state; using native workers\n");
@@ -1229,6 +1255,7 @@ static shared_worker_team *__kmp_shared_workers_reserve(kmp_root_t *root,
   shared_worker_team *context =
       static_cast<shared_worker_team *>(std::calloc(1, sizeof(*context)));
   if (context == nullptr) {
+    shared_workers_attempt = "allocation-failed";
     std::fprintf(stderr, "OMP: shared-workers borrowed team allocation failed; "
                          "using native workers\n");
     return nullptr;
@@ -1236,6 +1263,7 @@ static shared_worker_team *__kmp_shared_workers_reserve(kmp_root_t *root,
   context->members = static_cast<shared_worker_member *>(
       std::calloc(worker_count, sizeof(*context->members)));
   if (context->members == nullptr) {
+    shared_workers_attempt = "allocation-failed";
     std::free(context);
     std::fprintf(stderr, "OMP: shared-workers member allocation failed; "
                          "using native workers\n");
@@ -1251,6 +1279,7 @@ static shared_worker_team *__kmp_shared_workers_reserve(kmp_root_t *root,
     while (gtid < __kmp_threads_capacity && __kmp_threads[gtid] != nullptr)
       ++gtid;
     if (gtid >= __kmp_threads_capacity) {
+      shared_workers_attempt = "no-gtid";
       for (uint32_t i = 0; i < rank; ++i) {
         team->t.t_threads[i + 1] = nullptr;
         __kmp_shared_workers_retire(context->members[i].thread);
@@ -1282,7 +1311,14 @@ static shared_worker_team *__kmp_shared_workers_reserve(kmp_root_t *root,
   const sw_provider_status status = shared_workers_team_api.reserve_team(
       nullptr, worker_count, &callbacks, 5000, &context->lease);
   if (status != SW_STATUS_OK) {
+    shared_workers_attempt = status == SW_STATUS_BUSY ? "busy" :
+                             status == SW_STATUS_PREPARE_FAILED ? "prepare" :
+                             "reservation-failed";
+    // Failed reservations drain callbacks before returning to the primary.
     for (uint32_t rank = 0; rank < worker_count; ++rank) {
+      if (status == SW_STATUS_PREPARE_FAILED &&
+          context->members[rank].injected_failure)
+        shared_workers_attempt = context->members[rank].injected_failure;
       team->t.t_threads[rank + 1] = nullptr;
       __kmp_shared_workers_retire(context->members[rank].thread);
     }
@@ -1294,6 +1330,7 @@ static shared_worker_team *__kmp_shared_workers_reserve(kmp_root_t *root,
                  status);
     return nullptr;
   }
+  shared_workers_attempt = "reserved";
   return context;
 }
 #endif
@@ -4371,6 +4408,9 @@ int __kmp_register_root(int initial_thread) {
 
   /* prepare the primary thread for get_gtid() */
   __kmp_gtid_set_specific(gtid);
+#if defined(LIBOMP_ENABLE_SHARED_WORKERS_PROVIDER)
+  ++shared_workers_root_generation;
+#endif
 
 #if USE_ITT_BUILD
   __kmp_itt_thread_name(gtid);
@@ -6869,8 +6909,10 @@ __kmp_shared_workers_prepare(uint64_t native_id, uint32_t rank,
   const char *failure = __kmp_shared_workers_getenv(
       "PARALLEL_LAB_SHARED_WORKERS_TEST_FAIL_PREPARE");
   if (rank == 0 && failure != nullptr &&
-      std::strcmp(failure, "before-attach") == 0)
+      std::strcmp(failure, "before-attach") == 0) {
+    member->injected_failure = "before-attach";
     return SW_STATUS_PREPARE_FAILED;
+  }
   const int gtid = member->thread->th.th_info.ds.ds_gtid;
   member->saved_gtid = __kmp_gtid_get_specific();
   if (!__kmp_attach_shared_worker(gtid, member->thread))
@@ -6879,12 +6921,16 @@ __kmp_shared_workers_prepare(uint64_t native_id, uint32_t rank,
   member->tls_installed = true;
   member->prepared = true;
   if (rank == 0 && failure != nullptr &&
-      std::strcmp(failure, "after-attach") == 0)
+      std::strcmp(failure, "after-attach") == 0) {
+    member->injected_failure = "after-attach";
     return SW_STATUS_PREPARE_FAILED;
+  }
   if (failure != nullptr &&
       std::strcmp(failure, "after-last-attach") == 0 &&
-      rank + 1 == static_cast<shared_worker_team *>(opaque)->worker_count)
+      rank + 1 == static_cast<shared_worker_team *>(opaque)->worker_count) {
+    member->injected_failure = "after-last-attach";
     return SW_STATUS_PREPARE_FAILED;
+  }
   return SW_STATUS_OK;
 }
 
