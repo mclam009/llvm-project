@@ -1,4 +1,7 @@
 // RUN: %libomp-cxx-compile-and-run
+// The default lookup is thread-local data on Linux; check the others as well.
+// RUN: env KMP_GTID_MODE=1 %libomp-run
+// RUN: env KMP_GTID_MODE=2 %libomp-run
 
 #include <omp.h>
 

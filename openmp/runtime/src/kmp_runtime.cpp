@@ -7260,6 +7260,9 @@ void __kmp_internal_end_thread(int gtid_req) {
         if (gtid_req < 0) {
           // A hard pause returns to its caller, unlike the TLS destructor.
           __kmp_gtid_set_specific(-1);
+#ifdef KMP_TDATA_GTID
+          __kmp_gtid = KMP_GTID_DNE;
+#endif
         }
       }
     } else {
