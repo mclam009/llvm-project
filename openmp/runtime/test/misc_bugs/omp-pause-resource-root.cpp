@@ -1,21 +1,21 @@
-// RUN: %libomp-compile-and-run
+// RUN: %libomp-cxx-compile-and-run
 
 #include <omp.h>
-#include <pthread.h>
-#include <stdio.h>
+
+#include <cstdio>
+#include <thread>
 
 static int failures;
 
-static void *pause_from_root(void *arg) {
+static void pause_from_root() {
   int team_size = 0;
   int sum = 0;
-  (void)arg;
 
   if (omp_get_max_threads() < 1)
     ++failures;
   if (omp_pause_resource_all(omp_pause_hard) != 0) {
     ++failures;
-    return NULL;
+    return;
   }
 
   // Hard pause unregisters this root; the next OpenMP entry must register it
@@ -31,23 +31,18 @@ static void *pause_from_root(void *arg) {
   }
   if (team_size != 2 || sum != 1)
     ++failures;
-  return NULL;
 }
 
-int main(void) {
-  pthread_t thread;
-
+int main() {
   // Keep the runtime initialized while the sibling root pauses.
   (void)omp_get_max_threads();
-  if (pthread_create(&thread, NULL, pause_from_root, NULL) != 0)
-    return 1;
-  if (pthread_join(thread, NULL) != 0)
-    return 1;
+  std::thread thread(pause_from_root);
+  thread.join();
 
   if (failures) {
-    printf("failed: %d checks\n", failures);
+    std::printf("failed: %d checks\n", failures);
     return 1;
   }
-  printf("passed\n");
+  std::printf("passed\n");
   return 0;
 }
