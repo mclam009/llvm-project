@@ -654,10 +654,13 @@ void __kmp_dispatch_init_algorithm(ident_t *loc, int gtid,
                    " -> falling-through to static_greedy\n",
                    gtid));
     schedule = kmp_sch_static_greedy;
-    if (nth > 1)
-      pr->u.p.parm1 = ((tc + nth - 1) / nth + chunk - 1) & ~(chunk - 1);
-    else
+    if (nth > 1) {
+      // tc + nth - 1 can wrap when the trip count is near the maximum of UT
+      UT per_thread = (UT)tc / (UT)nth + ((UT)tc % (UT)nth != 0);
+      pr->u.p.parm1 = (per_thread + (UT)chunk - 1) & ~((UT)chunk - 1);
+    } else {
       pr->u.p.parm1 = tc;
+    }
     break;
   } // case
   case kmp_sch_guided_simd:
@@ -824,7 +827,9 @@ void __kmp_dispatch_init_algorithm(ident_t *loc, int gtid,
         100,
         ("__kmp_dispatch_init_algorithm: T#%d kmp_sch_static_greedy case\n",
          gtid));
-    pr->u.p.parm1 = (nproc > 1) ? (tc + nproc - 1) / nproc : tc;
+    // tc + nproc - 1 can wrap when the trip count is near the maximum of UT
+    pr->u.p.parm1 =
+        (nproc > 1) ? (UT)tc / (UT)nproc + ((UT)tc % (UT)nproc != 0) : tc;
     break;
   case kmp_sch_static_chunked:
   case kmp_sch_dynamic_chunked:
@@ -1662,7 +1667,6 @@ int __kmp_dispatch_next_algorithm(int gtid,
     } else {
       start = pr->u.p.lb;
       init *= chunk;
-      limit = chunk + init - 1;
       incr = pr->u.p.st;
       KMP_COUNT_DEVELOPER_VALUE(FOR_static_steal_chunks, 1);
 
@@ -1670,12 +1674,15 @@ int __kmp_dispatch_next_algorithm(int gtid,
       // keep track of done chunks for possible early exit from stealing
       // TODO: count executed chunks locally with rare update of shared location
       // test_then_inc<ST>((volatile ST *)&sh->u.s.iteration);
-      if ((last = (limit >= trip)) != 0) {
+      // Adding a full chunk can wrap before we clamp a short final chunk.
+      if ((last = (trip - init < (UT)chunk)) != 0) {
         limit = trip;
         // Clang copies lastprivate out after dispatch ends. This chunk
         // exhausts our range; stealing earlier work on the next call would
         // overwrite both the last-chunk flag and the private value.
         pr->u.p.parm3 = 0;
+      } else {
+        limit = init + ((UT)chunk - 1);
       }
       if (p_st != NULL)
         *p_st = incr;
@@ -1712,23 +1719,26 @@ int __kmp_dispatch_next_algorithm(int gtid,
   case kmp_sch_static_greedy: /* original code for kmp_sch_static_greedy was
                                  merged here */
   case kmp_sch_static_chunked: {
-    T parm1;
+    UT chunk = (UT)pr->u.p.parm1;
+    UT index = (UT)pr->u.p.count + (UT)tid;
 
     KD_TRACE(100, ("__kmp_dispatch_next_algorithm: T#%d "
                    "kmp_sch_static_[affinity|chunked] case\n",
                    gtid));
-    parm1 = pr->u.p.parm1;
 
     trip = pr->u.p.tc - 1;
-    init = parm1 * (pr->u.p.count + tid);
 
-    if ((status = (init <= trip)) != 0) {
+    // The first index beyond the final chunk need not fit in UT.
+    if ((status = (index <= trip / chunk)) != 0) {
+      init = chunk * index;
       start = pr->u.p.lb;
       incr = pr->u.p.st;
-      limit = parm1 + init - 1;
 
-      if ((last = (limit >= trip)) != 0)
+      // Adding a full chunk can wrap before we clamp a short final chunk.
+      if ((last = (trip - init < chunk)) != 0)
         limit = trip;
+      else
+        limit = init + (chunk - 1);
 
       if (p_st != NULL)
         *p_st = incr;
@@ -2238,10 +2248,10 @@ static int __kmp_dispatch_next(ident_t *loc, int gtid, kmp_int32 *p_last,
       KD_TRACE(100, ("__kmp_dispatch_next: T#%d kmp_sch_dynamic_chunked case\n",
                      gtid));
 
-      init = chunk * pr->u.p.count++;
       trip = pr->u.p.tc - 1;
 
-      if ((status = (init <= trip)) == 0) {
+      // The first index beyond the final chunk need not fit in UT.
+      if ((status = ((UT)pr->u.p.count <= trip / (UT)chunk)) == 0) {
         *p_lb = 0;
         *p_ub = 0;
         //                if ( p_last != NULL )
@@ -2255,14 +2265,16 @@ static int __kmp_dispatch_next(ident_t *loc, int gtid, kmp_int32 *p_last,
         }
       } else {
         start = pr->u.p.lb;
-        limit = chunk + init - 1;
+        init = (UT)chunk * pr->u.p.count++;
         incr = pr->u.p.st;
 
-        if ((last = (limit >= trip)) != 0) {
+        if ((last = (trip - init < (UT)chunk)) != 0) {
           limit = trip;
 #if KMP_OS_WINDOWS
           pr->u.p.last_upper = pr->u.p.ub;
 #endif /* KMP_OS_WINDOWS */
+        } else {
+          limit = init + ((UT)chunk - 1);
         }
         if (p_last != NULL)
           *p_last = last;
