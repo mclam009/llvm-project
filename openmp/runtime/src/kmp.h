@@ -1899,7 +1899,8 @@ typedef struct kmp_sched_flags {
   unsigned contains_last : 1;
   unsigned use_hier : 1; // Used in KMP_USE_HIER_SCHED code
   unsigned use_hybrid : 1; // Used in KMP_WEIGHTED_ITERATIONS_SUPPORTED code
-  unsigned unused : 27;
+  unsigned in_progress : 1; // the thread has not ended its part of the loop
+  unsigned unused : 26;
 } kmp_sched_flags_t;
 
 KMP_BUILD_ASSERT(sizeof(kmp_sched_flags_t) == 4);
@@ -3832,6 +3833,7 @@ extern void __kmpc_dispatch_fini_8u(ident_t *loc, kmp_int32 gtid);
 
 extern void __kmpc_dispatch_deinit(ident_t *loc, kmp_int32 gtid);
 extern void __kmp_dispatch_retire_cancelled(kmp_info_t *th, kmp_team_t *team);
+extern void __kmp_dispatch_leave_cancelled(kmp_int32 gtid, void *codeptr);
 
 #ifdef KMP_GOMP_COMPAT
 

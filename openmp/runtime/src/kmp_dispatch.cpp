@@ -1092,6 +1092,9 @@ __kmp_dispatch_init(ident_t *loc, int gtid, enum sched_type schedule, T lb,
 #endif
                                 chunk, (T)th->th.th_team_nproc,
                                 (T)th->th.th_info.ds.ds_tid);
+  // Until __kmp_dispatch_next returns 0, or the thread leaves the loop at a
+  // cancellation point (__kmp_dispatch_leave_cancelled)
+  pr->flags.in_progress = TRUE;
   if (active) {
     if (pr->flags.ordered == 0) {
       th->th.th_dispatch->th_deo_fcn = __kmp_dispatch_deo_error;
@@ -2333,6 +2336,8 @@ static int __kmp_dispatch_next(ident_t *loc, int gtid, kmp_int32 *p_last,
 #if INCLUDE_SSC_MARKS
     SSC_MARK_DISPATCH_NEXT();
 #endif
+    if (status == 0)
+      pr->flags.in_progress = FALSE;
     OMPT_LOOP_DISPATCH(*p_lb, *p_ub, pr->u.p.st, status);
     OMPT_LOOP_END;
     KMP_STATS_LOOP_END;
@@ -2429,6 +2434,7 @@ static int __kmp_dispatch_next(ident_t *loc, int gtid, kmp_int32 *p_last,
         }
       }
 
+      pr->flags.in_progress = FALSE;
       th->th.th_dispatch->th_deo_fcn = NULL;
       th->th.th_dispatch->th_dxo_fcn = NULL;
       th->th.th_dispatch->th_dispatch_sh_current = NULL;
@@ -2533,6 +2539,54 @@ void __kmp_dispatch_retire_cancelled(kmp_info_t *th, kmp_team_t *team) {
     KMP_MB();
     sh->buffer_index += nbuf;
   }
+}
+
+/*!
+End the calling thread's part of a construct that __kmp_dispatch_init began
+(a loop scheduled at run time, or GCC's sections construct) when the thread
+leaves the construct at a cancellation point.
+
+The thread's part of such a construct ends when __kmp_dispatch_next returns 0,
+and a thread that a cancel or cancellation point construct sends to the end of
+the construct does not make that call. End it here as __kmp_dispatch_next
+would have: tell an OMPT tool that the construct ended for the thread, and
+forget the construct, so that a later cancellation in the region does not end
+it again. The construct's shared buffer is retired by
+__kmp_dispatch_retire_cancelled once all threads have arrived at the barrier
+that ends the construct. A statically scheduled loop needs nothing here: the
+compiler calls __kmpc_for_static_fini on the way out.
+
+@param gtid  global thread number
+@param codeptr  the return address of the cancellation, for an OMPT tool
+*/
+void __kmp_dispatch_leave_cancelled(kmp_int32 gtid, void *codeptr) {
+  kmp_info_t *th = __kmp_threads[gtid];
+  kmp_disp_t *disp = th->th.th_dispatch;
+  int active = !th->th.th_team->t.t_serialized;
+  // The private buffer that __kmp_dispatch_next uses
+  dispatch_private_info_t *pr =
+      active ? disp->th_dispatch_pr_current : disp->th_disp_buffer;
+  if (pr == NULL || !pr->flags.in_progress)
+    return; // not in a construct that __kmp_dispatch_init began
+  KD_TRACE(100, ("__kmp_dispatch_leave_cancelled: T#%d\n", gtid));
+  pr->flags.in_progress = FALSE;
+  if (active) {
+    disp->th_deo_fcn = NULL;
+    disp->th_dxo_fcn = NULL;
+    disp->th_dispatch_sh_current = NULL;
+    disp->th_dispatch_pr_current = NULL;
+  }
+#if OMPT_SUPPORT && OMPT_OPTIONAL
+  if (ompt_enabled.ompt_callback_work) {
+    ompt_team_info_t *team_info = __ompt_get_teaminfo(0, NULL);
+    ompt_task_info_t *task_info = __ompt_get_task_info_object(0);
+    ompt_callbacks.ompt_callback(ompt_callback_work)(
+        ompt_get_work_schedule(pr->schedule), ompt_scope_end,
+        &(team_info->parallel_data), &(task_info->task_data), 0, codeptr);
+  }
+#else
+  (void)codeptr;
+#endif
 }
 
 /*!

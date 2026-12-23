@@ -70,6 +70,14 @@ kmp_int32 __kmpc_cancel(ident_t *loc_ref, kmp_int32 gtid, kmp_int32 cncl_kind) {
                 OMPT_GET_RETURN_ADDRESS(0));
           }
 #endif // OMPT_SUPPORT && OMPT_OPTIONAL
+          if (cncl_kind != cancel_parallel) {
+            // The thread leaves the loop or sections construct
+#if OMPT_SUPPORT && OMPT_OPTIONAL
+            __kmp_dispatch_leave_cancelled(gtid, OMPT_GET_RETURN_ADDRESS(0));
+#else
+            __kmp_dispatch_leave_cancelled(gtid, NULL);
+#endif
+          }
           return 1 /* true */;
         }
         break;
@@ -177,6 +185,14 @@ kmp_int32 __kmpc_cancellationpoint(ident_t *loc_ref, kmp_int32 gtid,
                   OMPT_GET_RETURN_ADDRESS(0));
             }
 #endif
+            if (cncl_kind != cancel_parallel) {
+              // The thread leaves the loop or sections construct
+#if OMPT_SUPPORT && OMPT_OPTIONAL
+              __kmp_dispatch_leave_cancelled(gtid, OMPT_GET_RETURN_ADDRESS(0));
+#else
+              __kmp_dispatch_leave_cancelled(gtid, NULL);
+#endif
+            }
             return 1 /* true */;
           }
           KMP_ASSERT(0 /* false */);
