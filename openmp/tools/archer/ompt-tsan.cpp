@@ -201,12 +201,6 @@ static ompt_get_parallel_info_t ompt_get_parallel_info;
 
 typedef char ompt_tsan_clockid;
 
-static uint64_t my_next_id() {
-  static uint64_t ID = 0;
-  uint64_t ret = __sync_fetch_and_add(&ID, 1);
-  return ret;
-}
-
 static int pagesize{0};
 
 // Data structure to provide a threadsafe pool of reusable objects.
@@ -215,6 +209,17 @@ namespace {
 template <typename T> struct DataPool final {
   static __thread DataPool<T> *ThreadDataPool;
   std::mutex DPMutex{};
+
+  // The calling thread's pool. ompt_callback_thread_begin creates it up front,
+  // but a thread may run OpenMP code without one (a worker lent to the OpenMP
+  // runtime by another runtime), so it is also created on first use.
+  static DataPool<T> *GetThreadDataPool() {
+    if (!ThreadDataPool) {
+      ThreadDataPool = new DataPool<T>;
+      TsanNewMemory(ThreadDataPool, sizeof(*ThreadDataPool));
+    }
+    return ThreadDataPool;
+  }
 
   // store unused objects
   std::vector<T *> DataPointer{};
@@ -314,7 +319,7 @@ template <typename T> struct DataPool final {
 template <typename T> struct DataPoolEntry {
   DataPool<T> *owner;
 
-  static T *New() { return DataPool<T>::ThreadDataPool->getData(); }
+  static T *New() { return DataPool<T>::GetThreadDataPool()->getData(); }
 
   void Delete() {
     static_cast<T *>(this)->Reset();
@@ -600,30 +605,46 @@ static inline TaskData *ToTaskData(ompt_data_t *task_data) {
 static std::unordered_map<ompt_wait_id_t, std::mutex> Locks;
 static std::mutex LocksMutex;
 
+// An OpenMP thread is not always a native thread of its own. The OpenMP runtime
+// can lend a native thread that is also an OpenMP root to the team of another
+// root (a worker that oneTBB lends through the shared-workers provider), and a
+// root whose registration a hard pause cleared begins again on its native
+// thread, so OpenMP threads follow one another, and nest, on one native thread.
+// The pools of a native thread are therefore owned by the OpenMP thread that
+// began when the native thread had none; thread_data->ptr holds the pool that
+// it created, and only that OpenMP thread, ending on that native thread, frees
+// them and clears the thread-local pointers. Any other begin shares the pools,
+// and any other end leaves them to their owner. The owner ends last: an OpenMP
+// thread ends on its own native thread, and a native thread lent to a team
+// returns before the OpenMP thread that it was before can end there. Pools
+// that a thread creates on first use, without a thread_begin, have no owner
+// and last until the process ends.
 static void ompt_tsan_thread_begin(ompt_thread_t thread_type,
                                    ompt_data_t *thread_data) {
-  ParallelDataPool::ThreadDataPool = new ParallelDataPool;
-  TsanNewMemory(ParallelDataPool::ThreadDataPool,
-                sizeof(ParallelDataPool::ThreadDataPool));
-  TaskgroupPool::ThreadDataPool = new TaskgroupPool;
-  TsanNewMemory(TaskgroupPool::ThreadDataPool,
-                sizeof(TaskgroupPool::ThreadDataPool));
-  TaskDataPool::ThreadDataPool = new TaskDataPool;
-  TsanNewMemory(TaskDataPool::ThreadDataPool,
-                sizeof(TaskDataPool::ThreadDataPool));
-  DependencyDataPool::ThreadDataPool = new DependencyDataPool;
-  TsanNewMemory(DependencyDataPool::ThreadDataPool,
-                sizeof(DependencyDataPool::ThreadDataPool));
-  thread_data->value = my_next_id();
+  thread_data->ptr = nullptr;
+  if (TaskDataPool::ThreadDataPool)
+    return;
+  ParallelDataPool::GetThreadDataPool();
+  TaskgroupPool::GetThreadDataPool();
+  TaskDataPool::GetThreadDataPool();
+  DependencyDataPool::GetThreadDataPool();
+  thread_data->ptr = TaskDataPool::ThreadDataPool;
 }
 
 static void ompt_tsan_thread_end(ompt_data_t *thread_data) {
-  TsanIgnoreWritesBegin();
-  delete ParallelDataPool::ThreadDataPool;
-  delete TaskgroupPool::ThreadDataPool;
-  delete TaskDataPool::ThreadDataPool;
-  delete DependencyDataPool::ThreadDataPool;
-  TsanIgnoreWritesEnd();
+  if (thread_data->ptr && thread_data->ptr == TaskDataPool::ThreadDataPool) {
+    TsanIgnoreWritesBegin();
+    delete ParallelDataPool::ThreadDataPool;
+    ParallelDataPool::ThreadDataPool = nullptr;
+    delete TaskgroupPool::ThreadDataPool;
+    TaskgroupPool::ThreadDataPool = nullptr;
+    delete TaskDataPool::ThreadDataPool;
+    TaskDataPool::ThreadDataPool = nullptr;
+    delete DependencyDataPool::ThreadDataPool;
+    DependencyDataPool::ThreadDataPool = nullptr;
+    TsanIgnoreWritesEnd();
+  }
+  thread_data->ptr = nullptr;
 }
 
 /// OMPT event callbacks for handling parallel regions.
