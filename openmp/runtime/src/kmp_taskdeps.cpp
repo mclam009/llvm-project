@@ -871,13 +871,14 @@ kmp_int32 __kmpc_omp_task_with_deps(ident_t *loc_ref, kmp_int32 gtid,
 
 #if OMPT_SUPPORT
 void __ompt_taskwait_dep_finish(kmp_taskdata_t *current_task,
-                                ompt_data_t *taskwait_task_data) {
+                                ompt_data_t *taskwait_task_data,
+                                ompt_data_t earlier_task_data) {
   if (ompt_enabled.ompt_callback_task_schedule) {
     ompt_callbacks.ompt_callback(ompt_callback_task_schedule)(
         taskwait_task_data, ompt_taskwait_complete, NULL);
   }
   current_task->ompt_task_info.frame.enter_frame.ptr = NULL;
-  *taskwait_task_data = ompt_data_none;
+  *taskwait_task_data = earlier_task_data;
 }
 #endif /* OMPT_SUPPORT */
 
@@ -927,8 +928,15 @@ void __kmpc_omp_taskwait_deps_51(ident_t *loc_ref, kmp_int32 gtid,
   //  - creation of the taskwait task
   //  - dependences of the taskwait task
   //  - schedule and finish of the taskwait task
+  // The thread's task_data holds the taskwait task's data, which
+  // __kmp_track_dependence reports as the sink of its dependences. It can be in
+  // use already: by the taskwait of a task that this thread runs while it
+  // waits, or by a worker's join barrier, which keeps the data of the implicit
+  // task there for its end events and runs tasks while it waits. Restore the
+  // earlier data when the taskwait ends.
   ompt_data_t *taskwait_task_data = &thread->th.ompt_thread_info.task_data;
-  KMP_ASSERT(taskwait_task_data->ptr == NULL);
+  ompt_data_t earlier_task_data = *taskwait_task_data;
+  *taskwait_task_data = ompt_data_none;
   if (ompt_enabled.enabled) {
     if (!current_task->ompt_task_info.frame.enter_frame.ptr)
       current_task->ompt_task_info.frame.enter_frame.ptr =
@@ -1008,7 +1016,8 @@ void __kmpc_omp_taskwait_deps_51(ident_t *loc_ref, kmp_int32 gtid,
                   "dependences : loc=%p\n",
                   gtid, loc_ref));
 #if OMPT_SUPPORT
-    __ompt_taskwait_dep_finish(current_task, taskwait_task_data);
+    __ompt_taskwait_dep_finish(current_task, taskwait_task_data,
+                               earlier_task_data);
 #endif /* OMPT_SUPPORT */
     return;
   }
@@ -1023,7 +1032,8 @@ void __kmpc_omp_taskwait_deps_51(ident_t *loc_ref, kmp_int32 gtid,
                   "dependences : loc=%p\n",
                   gtid, loc_ref));
 #if OMPT_SUPPORT
-    __ompt_taskwait_dep_finish(current_task, taskwait_task_data);
+    __ompt_taskwait_dep_finish(current_task, taskwait_task_data,
+                               earlier_task_data);
 #endif /* OMPT_SUPPORT */
 
     // There may still be references to this node here, due to task stealing.
@@ -1060,7 +1070,8 @@ void __kmpc_omp_taskwait_deps_51(ident_t *loc_ref, kmp_int32 gtid,
   KMP_DEBUG_ASSERT(nrefs == 3);
 
 #if OMPT_SUPPORT
-  __ompt_taskwait_dep_finish(current_task, taskwait_task_data);
+  __ompt_taskwait_dep_finish(current_task, taskwait_task_data,
+                             earlier_task_data);
 #endif /* OMPT_SUPPORT */
   KA_TRACE(10, ("__kmpc_omp_taskwait_deps(exit): T#%d finished waiting : loc=%p\
                 \n",
