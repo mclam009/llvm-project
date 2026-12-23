@@ -4467,6 +4467,17 @@ TemplateDeclInstantiator::VisitOMPDeclareMapperDecl(OMPDeclareMapperDecl *D) {
   // Instantiate map clauses.
   for (OMPClause *C : D->clauselists()) {
     auto *OldC = cast<OMPMapClause>(C);
+    // The iterator modifier first, as the list items refer to its iterators.
+    Expr *IteratorModifier = OldC->getIteratorModifier();
+    if (IteratorModifier) {
+      ExprResult NewModifier =
+          SemaRef.SubstExpr(IteratorModifier, TemplateArgs);
+      if (NewModifier.isInvalid()) {
+        IsCorrect = false;
+        break;
+      }
+      IteratorModifier = NewModifier.get();
+    }
     SmallVector<Expr *, 4> NewVars;
     for (Expr *OE : OldC->varlist()) {
       Expr *NE = SemaRef.SubstExpr(OE, TemplateArgs).get();
@@ -4488,7 +4499,7 @@ TemplateDeclInstantiator::VisitOMPDeclareMapperDecl(OMPDeclareMapperDecl *D) {
     OMPVarListLocTy Locs(OldC->getBeginLoc(), OldC->getLParenLoc(),
                          OldC->getEndLoc());
     OMPClause *NewC = SemaRef.OpenMP().ActOnOpenMPMapClause(
-        OldC->getIteratorModifier(), OldC->getMapTypeModifiers(),
+        IteratorModifier, OldC->getMapTypeModifiers(),
         OldC->getMapTypeModifiersLoc(), SS, NewNameInfo, OldC->getMapType(),
         OldC->isImplicitMapType(), OldC->getMapLoc(), OldC->getColonLoc(),
         NewVars, Locs);

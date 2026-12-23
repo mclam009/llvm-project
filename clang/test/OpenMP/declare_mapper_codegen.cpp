@@ -1067,7 +1067,9 @@ typedef struct myvec {
 } myvec_t;
 
 #pragma omp declare mapper(id: myvec_t v) map(iterator(it=0:v.a), tofrom: v.b[it])
-// CK5: @[[ITER:[a-zA-Z0-9_]+]] = global i32 0, align 4
+// The iterator is a variable of the function that maps the iterations of an
+// element, not a global.
+// CK5-NOT: global i32
 
 void foo(){ 
   myvec_t s;
@@ -1101,11 +1103,9 @@ void foo(){
 // CK5: br i1 [[ISEMPTY]], label %[[DONE:[^,]+]], label %[[LBODY:[^,]+]]
 // CK5: [[LBODY]]
 // CK5: [[PTR:%.+]] = phi ptr [ [[BEGIN]], %{{.+}} ], [ [[PTRNEXT:%.+]], %[[LCORRECT:[^,]+]] ]
-// CK5-DAG: [[ABEGIN:%.+]] = getelementptr inbounds nuw %struct.myvec, ptr [[PTR]], i32 0, i32 1
-// CK5-DAG: load i32, ptr @[[ITER]], align 4
 // CK5-DAG: [[PRESIZE:%.+]] = call i64 @__tgt_mapper_num_components(ptr [[HANDLE]])
 // CK5-DAG: [[SHIPRESIZE:%.+]] = shl i64 [[PRESIZE]], 48
-// CK5-DAG: [[MEMBERTYPE:%.+]] = add nuw i64 0, [[SHIPRESIZE]]
+// CK5-DAG: [[MEMBERTYPE:%.+]] = add nuw i64 3, [[SHIPRESIZE]]
 // CK5-DAG: [[TYPETF:%.+]] = and i64 [[TYPE]], 3
 // CK5-DAG: [[ISALLOC:%.+]] = icmp eq i64 [[TYPETF]], 0
 // CK5-DAG: br i1 [[ISALLOC]], label %[[ALLOC:[^,]+]], label %[[ALLOCELSE:[^,]+]]
@@ -1126,7 +1126,9 @@ void foo(){
 // CK5-DAG: br label %[[TYEND]]
 // CK5-DAG: [[TYEND]]
 // CK5-DAG: [[TYPE1:%.+]] = phi i64 [ [[ALLOCTYPE]], %[[ALLOC]] ], [ [[TOTYPE]], %[[TO]] ], [ [[FROMTYPE]], %[[FROM]] ], [ [[MEMBERTYPE]], %[[TOELSE]] ]
-// CK5: call void @__tgt_push_mapper_component(ptr [[HANDLE]], ptr [[PTR]], ptr [[ABEGIN]], i64 {{.*}}, i64 [[TYPE1]], {{.*}})
+// The list item with the iterator modifier: a function of its own maps the
+// iterations of the element.
+// CK5: call void [[ITERFUNC:@[.]omp_mapper_iterations]](ptr [[HANDLE]], ptr [[PTR]], ptr [[PTR]], i64 {{[0-9]+}}, i64 [[TYPE1]], {{.*}})
 // CK5: [[PTRNEXT]] = getelementptr %struct.myvec, ptr [[PTR]], i32 1
 // CK5: [[ISDONE:%.+]] = icmp eq ptr [[PTRNEXT]], [[PTREND]]
 // CK5: br i1 [[ISDONE]], label %[[LEXIT:[^,]+]], label %[[LBODY]]
@@ -1145,6 +1147,36 @@ void foo(){
 // CK5: br label %[[DONE]]
 // CK5: [[DONE]]
 // CK5: ret void
+
+// The iterations of element v (the begin argument): it = 0:v.a, and for each
+// the components of v.b[it], the combined entry of v and the element of v.b,
+// whose MEMBER_OF field counts from the components pushed before.
+// CK5: define internal void [[ITERFUNC]](ptr noundef %{{.+}}, ptr noundef %{{.+}}, ptr noundef %{{.+}}, i64 noundef %{{.+}}, i64 noundef %{{.+}}, ptr noundef %{{.+}})
+// CK5: [[IT:%.+]] = alloca i32
+// CK5: [[COUNTER:%.+]] = alloca i32
+// CK5: [[IHANDLE:%.+]] = load ptr, ptr %{{.+}}
+// CK5: [[ITYPE:%.+]] = load i64, ptr %{{.+}}
+// CK5: [[TF:%.+]] = and i64 [[ITYPE]], 3
+// CK5: [[KEEP:%.+]] = or i64 [[TF]], -4
+// CK5: [[V:%.+]] = load ptr, ptr %{{.+}}
+// CK5: [[VA:%.+]] = getelementptr inbounds nuw %struct.myvec, ptr [[V]], i32 0, i32 0
+// CK5: load i32, ptr [[VA]]
+// CK5: store i32 0, ptr [[COUNTER]]
+// CK5: iter.body:
+// CK5: store i32 %{{.+}}, ptr [[IT]]
+// CK5: [[VB:%.+]] = getelementptr inbounds nuw %struct.myvec, ptr [[V]], i32 0, i32 1
+// CK5: load i32, ptr [[IT]]
+// CK5: [[ELEM:%.+]] = getelementptr inbounds double, ptr %{{.+}}, i{{32|64}} %{{.+}}
+// CK5: [[NUM:%.+]] = call i64 @__tgt_mapper_num_components(ptr [[IHANDLE]])
+// CK5: call void @__tgt_push_mapper_component(ptr [[IHANDLE]], ptr [[V]], ptr [[VB]], i64 %{{.+}}, i64 %{{.+}}, ptr null)
+// CK5: [[PARENT:%.+]] = urem i64 [[NUM]], 65535
+// CK5: [[FIELD:%.+]] = add nuw i64 [[PARENT]], 1
+// CK5: [[MEMBEROF:%.+]] = shl i64 [[FIELD]], 48
+// CK5: [[PTEE:%.+]] = or i64 19, [[MEMBEROF]]
+// CK5: [[PTEETYPE:%.+]] = and i64 [[PTEE]], [[KEEP]]
+// CK5: call void @__tgt_push_mapper_component(ptr [[IHANDLE]], ptr [[VB]], ptr [[ELEM]], i64 8, i64 [[PTEETYPE]], ptr null)
+// CK5: iter.exit:
+// CK5-NEXT: ret void
 
 #endif // CK5
 

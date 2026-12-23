@@ -7342,12 +7342,16 @@ public:
 
     /// The list items of a clause with an iterator modifier: the entry that
     /// stands for all their iterations (see generateInfoForIteratorMaps), and
-    /// the components of one iteration, which its mapper function pushes.
+    /// the components of one iteration, which its mapper function pushes. On
+    /// a declare mapper, the mapper and its clause instead, whose mapper
+    /// function generates the components (emitMapperIteratorFunction).
     struct IteratorMapTy {
       unsigned Index = 0;
       MapFlagsArrayTy Types;
       MapValueDeclsArrayTy Mappers;
       MapExprsArrayTy Exprs;
+      const OMPDeclareMapperDecl *MapperDecl = nullptr;
+      const OMPClause *MapperClause = nullptr;
       llvm::Function *MapperFn = nullptr;
     };
     SmallVector<IteratorMapTy, 1> IteratorMaps;
@@ -9025,15 +9029,13 @@ private:
               IsImplicit, Mapper, VarRef, ForDeviceAddr);
         };
 
-    // On a construct, the list items of clauses with an iterator modifier get
-    // entries of their own, after those of all other list items and before
-    // the lookups of use_device_ptr and use_device_addr list items, which may
-    // refer to what they map (generateInfoForIteratorMaps); they come here
-    // for each iteration (ForIteration).
-    // FIXME: on a declare mapper (OpenMP 5.2) the list item is still mapped
-    // once, with the iterator as a variable of its own.
-    const bool SkipIteratorMaps =
-        !ForIteration && isa<const OMPExecutableDirective *>(CurDir);
+    // On a construct and on a declare mapper, the list items of clauses with
+    // an iterator modifier get entries of their own, after those of all other
+    // list items and before the lookups of use_device_ptr and use_device_addr
+    // list items, which may refer to what they map
+    // (generateInfoForIteratorMaps); they come here for each iteration
+    // (ForIteration).
+    const bool SkipIteratorMaps = !ForIteration;
     for (const auto *Cl : Clauses) {
       const auto *C = dyn_cast<OMPMapClause>(Cl);
       if (!C || (SkipIteratorMaps && getMapIteratorModifier(C)))
@@ -9698,15 +9700,40 @@ public:
   /// They are evaluated here, before the construct, as for any list item,
   /// into a heap buffer of {base, begin, size} records, which is the base and
   /// begin of the entry; its size is the number of iterations. The callers
-  /// free the buffer after the runtime call (emitIteratorMapCleanup).
+  /// free the buffer after the runtime call (emitIteratorMapCleanup). On a
+  /// declare mapper, see generateInfoForMapperIteratorClause.
   void generateInfoForIteratorMaps(MapCombinedInfoTy &CombinedInfo,
                                    llvm::OpenMPIRBuilder &OMPBuilder) const {
-    const auto *CurExecDir = dyn_cast<const OMPExecutableDirective *>(CurDir);
-    if (!CurExecDir)
+    if (const auto *MD = dyn_cast<const OMPDeclareMapperDecl *>(CurDir)) {
+      for (const OMPClause *C : MD->clauses())
+        if (getMapIteratorModifier(C))
+          generateInfoForMapperIteratorClause(MD, cast<OMPMapClause>(C),
+                                              CombinedInfo);
       return;
+    }
+    const auto *CurExecDir = cast<const OMPExecutableDirective *>(CurDir);
     for (const OMPClause *C : CurExecDir->clauses())
       if (const OMPIteratorExpr *IE = getMapIteratorModifier(C))
         generateInfoForIteratorClause(C, IE, CombinedInfo, OMPBuilder);
+  }
+
+  /// In the mapper function of clause \p C of a declare mapper, which has an
+  /// iterator modifier (emitMapperIteratorFunction), with the mapper's
+  /// variable privatized to the element that it maps: generate the
+  /// components of each iteration, in the loops over the iterators, and call
+  /// \p PushIteration with them.
+  void generateMapperIterations(
+      const OMPClause *C, llvm::OpenMPIRBuilder &OMPBuilder,
+      llvm::function_ref<void(MapCombinedInfoTy &)> PushIteration) const {
+    const OMPIteratorExpr *IE = getMapIteratorModifier(C);
+    SmallVector<llvm::Value *, 4> Counts(getIteratorCounts(C, IE).Counts);
+    OMPIteratorGeneratorScope IteratorScope(CGF, IE, Counts);
+    MapCombinedInfoTy IterationInfo;
+    generateAllInfoForClauses(
+        C, IterationInfo, OMPBuilder,
+        /*SkipVarSet=*/llvm::DenseSet<CanonicalDeclPtr<const Decl>>(),
+        /*ForIteration=*/true);
+    PushIteration(IterationInfo);
   }
 
   /// For a variable that the map clauses of a construct map only through list
@@ -10005,6 +10032,45 @@ private:
     IM.Types = IterationInfo.Types;
     IM.Mappers = IterationInfo.Mappers;
     IM.Exprs = IterationInfo.Exprs;
+  }
+
+  /// Generate the entry of the list items of clause \p C of declare mapper
+  /// \p MD, which has an iterator modifier (see generateInfoForIteratorMaps).
+  /// The mapper function of the declare mapper generates it for each element
+  /// that it maps, whose map clauses the iterations depend on, as in
+  /// map(iterator(i = 0:r.n), tofrom: r.row[i][0:1]). Its loops need a
+  /// function of their own: the entry is the element, with only the TO and
+  /// FROM bits of the clause, and its mapper function, which takes the
+  /// element as its begin argument, evaluates the iterations and pushes their
+  /// components (emitMapperIteratorFunction).
+  void
+  generateInfoForMapperIteratorClause(const OMPDeclareMapperDecl *MD,
+                                      const OMPMapClause *C,
+                                      MapCombinedInfoTy &CombinedInfo) const {
+    llvm::Value *Element =
+        CGF.EmitLValue(MD->getMapperVarRef()).getPointer(CGF);
+    CombinedInfo.Exprs.emplace_back(std::get<0>(*C->component_lists().begin()),
+                                    *C->getVarRefs().begin());
+    CombinedInfo.BasePointers.push_back(Element);
+    CombinedInfo.DevicePtrDecls.push_back(nullptr);
+    CombinedInfo.DevicePointers.push_back(DeviceInfoTy::None);
+    CombinedInfo.Pointers.push_back(Element);
+    CombinedInfo.Sizes.push_back(CGF.Builder.CreateIntCast(
+        CGF.getTypeSize(MD->getType()), CGF.Int64Ty, /*isSigned=*/true));
+    CombinedInfo.Types.push_back(
+        getMapTypeBits(C->getMapType(), C->getMapTypeModifiers(),
+                       /*MotionModifiers=*/{}, /*IsImplicit=*/false,
+                       /*AddPtrFlag=*/false, /*AddIsTargetParamFlag=*/false,
+                       /*IsNonContiguous=*/false) &
+        (OpenMPOffloadMappingFlags::OMP_MAP_TO |
+         OpenMPOffloadMappingFlags::OMP_MAP_FROM));
+    CombinedInfo.Mappers.push_back(nullptr);
+    CombinedInfo.NonContigInfo.Dims.push_back(1);
+    MapCombinedInfoTy::IteratorMapTy &IM =
+        CombinedInfo.IteratorMaps.emplace_back();
+    IM.Index = CombinedInfo.BasePointers.size() - 1;
+    IM.MapperDecl = MD;
+    IM.MapperClause = C;
   }
 
 public:
@@ -10854,6 +10920,42 @@ getIterationParents(ArrayRef<llvm::omp::OpenMPOffloadMappingFlags> Types) {
   return IsParent;
 }
 
+/// The map type of a component of an iteration of a list item with an
+/// iterator modifier, whose type is \p Flags (see emitIteratorMapperFunction):
+/// without a MEMBER_OF field it takes \p InheritedMemberOf, that of the map
+/// type of the mapper function; a MEMBER_OF field is shifted by \p NumBefore,
+/// the number of components pushed before the iteration, unless the parent
+/// has its index in \p Indices: a component before it that has a mapper may
+/// push more than one; and \p KeepMask keeps the TO and FROM bits that the
+/// map type has.
+static llvm::Value *emitIterationComponentType(
+    llvm::IRBuilderBase &B, unsigned MemberOffset,
+    llvm::omp::OpenMPOffloadMappingFlags Flags, llvm::Value *NumBefore,
+    ArrayRef<llvm::Value *> Indices, llvm::Value *InheritedMemberOf,
+    llvm::Value *KeepMask) {
+  using FlagsTy = std::underlying_type_t<llvm::omp::OpenMPOffloadMappingFlags>;
+  const FlagsTy MemberOfMask = static_cast<FlagsTy>(
+      llvm::omp::OpenMPOffloadMappingFlags::OMP_MAP_MEMBER_OF);
+  FlagsTy Bits = static_cast<FlagsTy>(Flags);
+  llvm::Value *Type = B.getInt64(Bits);
+  if ((Bits & MemberOfMask) == 0) {
+    Type = B.CreateOr(Type, InheritedMemberOf);
+  } else if ((Bits & MemberOfMask) != MemberOfMask) {
+    uint64_t Parent = ((Bits & MemberOfMask) >> MemberOffset) - 1;
+    llvm::Value *Index = NumBefore;
+    if (Parent < Indices.size() && Indices[Parent])
+      Index = Indices[Parent];
+    else if (Parent)
+      Index = B.CreateAdd(NumBefore, B.getInt64(Parent));
+    llvm::Value *Field = B.CreateNUWAdd(
+        B.CreateURem(Index, B.getInt64(MemberOfMask >> MemberOffset)),
+        B.getInt64(1));
+    Type = B.CreateOr(B.getInt64(Bits & ~MemberOfMask),
+                      B.CreateShl(Field, MemberOffset));
+  }
+  return B.CreateAnd(Type, KeepMask);
+}
+
 /// Emit the mapper function of the list items of a clause with an iterator
 /// modifier (see MappableExprsHandler::generateInfoForIteratorMaps). Its begin
 /// argument is the buffer of {base, begin, size} records, K = IM.Types.size()
@@ -10922,8 +11024,8 @@ static llvm::Function *emitIteratorMapperFunction(
   llvm::Value *First = B.CreateNUWMul(Iteration, B.getInt64(K));
   bool EmitNames =
       CGM.getCodeGenOpts().getDebugInfo() != llvm::codegenoptions::NoDebugInfo;
-  // The index of a parent that follows a component with a mapper, which may
-  // push more than one component, is read before the parent is pushed.
+  // The index of a parent that follows a component with a mapper is read
+  // before it is pushed.
   SmallVector<bool, 8> IsParent = getIterationParents(IM.Types);
   SmallVector<llvm::Value *, 8> Indices(K, nullptr);
   bool MapperBefore = false;
@@ -10939,24 +11041,9 @@ static llvm::Function *emitIteratorMapperFunction(
     if (MapperBefore && IsParent[J])
       Indices[J] = B.CreateCall(NumComponents, {Handle});
     MapperBefore |= IM.Mappers[J] != nullptr;
-    FlagsTy Flags = static_cast<FlagsTy>(IM.Types[J]);
-    llvm::Value *Type = B.getInt64(Flags);
-    if ((Flags & MemberOfMask) == 0) {
-      Type = B.CreateOr(Type, InheritedMemberOf);
-    } else if ((Flags & MemberOfMask) != MemberOfMask) {
-      uint64_t Parent = ((Flags & MemberOfMask) >> MemberOffset) - 1;
-      llvm::Value *Index = NumBefore;
-      if (Parent < K && Indices[Parent])
-        Index = Indices[Parent];
-      else if (Parent)
-        Index = B.CreateAdd(NumBefore, B.getInt64(Parent));
-      llvm::Value *Field = B.CreateNUWAdd(
-          B.CreateURem(Index, B.getInt64(MemberOfMask >> MemberOffset)),
-          B.getInt64(1));
-      Type = B.CreateOr(B.getInt64(Flags & ~MemberOfMask),
-                        B.CreateShl(Field, MemberOffset));
-    }
-    Type = B.CreateAnd(Type, KeepMask);
+    llvm::Value *Type =
+        emitIterationComponentType(B, MemberOffset, IM.Types[J], NumBefore,
+                                   Indices, InheritedMemberOf, KeepMask);
     llvm::Value *Name =
         EmitNames ? emitMappingInformation(CGF, OMPBuilder, IM.Exprs[J])
                   : llvm::Constant::getNullValue(PtrTy);
@@ -10977,13 +11064,136 @@ static llvm::Function *emitIteratorMapperFunction(
   return Fn;
 }
 
+/// Emit the mapper function of the list items of clause IM.MapperClause of
+/// declare mapper IM.MapperDecl, which has an iterator modifier (see
+/// MappableExprsHandler::generateInfoForMapperIteratorClause). Its begin
+/// argument is the element that the declare mapper maps. With the mapper's
+/// variable privatized to it, the loops over the iterators evaluate the
+/// list items of each iteration, and push their components, or call their
+/// mappers, with the types that emitIteratorMapperFunction gives them.
+static llvm::Function *emitMapperIteratorFunction(
+    CodeGenModule &CGM, llvm::OpenMPIRBuilder &OMPBuilder,
+    MappableExprsHandler::MapCombinedInfoTy::IteratorMapTy &IM) {
+  if (IM.MapperFn)
+    return IM.MapperFn;
+  using OpenMPOffloadMappingFlags = llvm::omp::OpenMPOffloadMappingFlags;
+  using FlagsTy = std::underlying_type_t<OpenMPOffloadMappingFlags>;
+  ASTContext &C = CGM.getContext();
+  const OMPDeclareMapperDecl *D = IM.MapperDecl;
+  QualType Ty = D->getType();
+  SourceLocation Loc = D->getLocation();
+  // void .omp_mapper_iterations.(void *handle, void *base, Ty *begin,
+  //                              int64_t size, int64_t type, void *name);
+  QualType Int64Ty = C.getIntTypeForBitwidth(64, /*Signed=*/true);
+  QualType ElementPtrTy = C.getPointerType(Ty);
+  auto Param = [&](QualType ParamTy) {
+    return ImplicitParamDecl::Create(C, /*DC=*/nullptr, Loc, /*Id=*/nullptr,
+                                     ParamTy, ImplicitParamKind::Other);
+  };
+  ImplicitParamDecl *HandleArg = Param(C.VoidPtrTy);
+  ImplicitParamDecl *BeginArg = Param(ElementPtrTy);
+  ImplicitParamDecl *TypeArg = Param(Int64Ty);
+  FunctionArgList Args{HandleArg, Param(C.VoidPtrTy), BeginArg, Param(Int64Ty),
+                       TypeArg,   Param(C.VoidPtrTy)};
+  const CGFunctionInfo &FnInfo =
+      CGM.getTypes().arrangeBuiltinFunctionDeclaration(C.VoidTy, Args);
+  llvm::FunctionType *FnTy = CGM.getTypes().GetFunctionType(FnInfo);
+  auto *Fn = llvm::Function::Create(
+      FnTy, llvm::GlobalValue::InternalLinkage,
+      CGM.getOpenMPRuntime().getName({"omp_mapper_iterations"}),
+      &CGM.getModule());
+  CGM.SetInternalFunctionAttributes(GlobalDecl(), Fn, FnInfo);
+  Fn->addFnAttr(llvm::Attribute::NoInline);
+  Fn->addFnAttr(llvm::Attribute::NoUnwind);
+  CodeGenFunction CGF(CGM);
+  CGF.StartFunction(GlobalDecl(), C.VoidTy, Fn, FnInfo, Args, Loc, Loc);
+  CGBuilderTy &B = CGF.Builder;
+  llvm::Value *Handle =
+      CGF.EmitLoadOfScalar(CGF.GetAddrOfLocalVar(HandleArg),
+                           /*Volatile=*/false, C.VoidPtrTy, Loc);
+  llvm::Value *MapType = CGF.EmitLoadOfScalar(CGF.GetAddrOfLocalVar(TypeArg),
+                                              /*Volatile=*/false, Int64Ty, Loc);
+  const FlagsTy ToFrom =
+      static_cast<FlagsTy>(OpenMPOffloadMappingFlags::OMP_MAP_TO |
+                           OpenMPOffloadMappingFlags::OMP_MAP_FROM);
+  llvm::Value *KeepMask = B.CreateOr(B.CreateAnd(MapType, ToFrom), ~ToFrom);
+  llvm::Value *InheritedMemberOf = B.CreateAnd(
+      MapType,
+      static_cast<FlagsTy>(OpenMPOffloadMappingFlags::OMP_MAP_MEMBER_OF));
+  llvm::Module &M = CGM.getModule();
+  llvm::FunctionCallee NumComponents = OMPBuilder.getOrCreateRuntimeFunction(
+      M, llvm::omp::OMPRTL___tgt_mapper_num_components);
+  llvm::FunctionCallee PushComponent = OMPBuilder.getOrCreateRuntimeFunction(
+      M, llvm::omp::OMPRTL___tgt_push_mapper_component);
+  const unsigned MemberOffset = OMPBuilder.getFlagMemberOffset();
+  bool EmitNames =
+      CGM.getCodeGenOpts().getDebugInfo() != llvm::codegenoptions::NoDebugInfo;
+  {
+    // The mapper's variable is the element.
+    CodeGenFunction::OMPPrivateScope Scope(CGF);
+    Scope.addPrivate(
+        cast<VarDecl>(cast<DeclRefExpr>(D->getMapperVarRef())->getDecl()),
+        CGF.EmitLoadOfPointerLValue(CGF.GetAddrOfLocalVar(BeginArg),
+                                    ElementPtrTy->castAs<PointerType>())
+            .getAddress());
+    (void)Scope.Privatize();
+    MappableExprsHandler MEHandler(*D, CGF);
+    MEHandler.generateMapperIterations(
+        IM.MapperClause, OMPBuilder,
+        [&](MappableExprsHandler::MapCombinedInfoTy &Info) {
+          for (OpenMPOffloadMappingFlags Type : Info.Types)
+            if (static_cast<FlagsTy>(
+                    Type & OpenMPOffloadMappingFlags::OMP_MAP_NON_CONTIG)) {
+              CGM.ErrorUnsupported(
+                  *cast<OMPMapClause>(IM.MapperClause)->getVarRefs().begin(),
+                  "non-contiguous array section with an iterator modifier");
+              return;
+            }
+          llvm::Value *NumBefore = B.CreateCall(NumComponents, {Handle});
+          // As in emitIteratorMapperFunction.
+          SmallVector<bool, 8> IsParent = getIterationParents(Info.Types);
+          SmallVector<llvm::Value *, 8> Indices(Info.BasePointers.size(),
+                                                nullptr);
+          bool MapperBefore = false;
+          for (unsigned J = 0, K = Info.BasePointers.size(); J < K; ++J) {
+            llvm::Value *Size = B.CreateIntCast(Info.Sizes[J], CGF.Int64Ty,
+                                                /*isSigned=*/false);
+            if (MapperBefore && IsParent[J])
+              Indices[J] = B.CreateCall(NumComponents, {Handle});
+            MapperBefore |= Info.Mappers[J] != nullptr;
+            llvm::Value *Type = emitIterationComponentType(
+                B, MemberOffset, Info.Types[J], NumBefore, Indices,
+                InheritedMemberOf, KeepMask);
+            llvm::Value *Name =
+                EmitNames
+                    ? emitMappingInformation(CGF, OMPBuilder, Info.Exprs[J])
+                    : llvm::Constant::getNullValue(CGF.VoidPtrTy);
+            llvm::Value *Args[] = {
+                Handle, Info.BasePointers[J], Info.Pointers[J], Size, Type,
+                Name};
+            if (Info.Mappers[J])
+              B.CreateCall(
+                  CGM.getOpenMPRuntime().getOrCreateUserDefinedMapperFunc(
+                      cast<OMPDeclareMapperDecl>(Info.Mappers[J])),
+                  Args);
+            else
+              B.CreateCall(PushComponent, Args);
+          }
+        });
+  }
+  CGF.FinishFunction();
+  IM.MapperFn = Fn;
+  return Fn;
+}
+
 /// The mapper function of entry \p I of \p CombinedInfo, if it has one.
 static llvm::Function *
 getMapperFunction(CodeGenFunction &CGF, llvm::OpenMPIRBuilder &OMPBuilder,
                   MappableExprsHandler::MapCombinedInfoTy &CombinedInfo,
                   unsigned I) {
   if (auto *IM = CombinedInfo.getIteratorMap(I))
-    return emitIteratorMapperFunction(CGF, OMPBuilder, *IM);
+    return IM->MapperDecl ? emitMapperIteratorFunction(CGF.CGM, OMPBuilder, *IM)
+                          : emitIteratorMapperFunction(CGF, OMPBuilder, *IM);
   if (CombinedInfo.Mappers[I])
     return CGF.CGM.getOpenMPRuntime().getOrCreateUserDefinedMapperFunc(
         cast<OMPDeclareMapperDecl>(CombinedInfo.Mappers[I]));
@@ -11230,13 +11440,12 @@ void CGOpenMPRuntime::emitUserDefinedMapper(const OMPDeclareMapperDecl *D,
   };
 
   auto CustomMapperCB = [&](unsigned I) {
-    llvm::Function *MapperFunc = nullptr;
-    if (CombinedInfo.Mappers[I]) {
-      // Call the corresponding mapper function.
-      MapperFunc = getOrCreateUserDefinedMapperFunc(
-          cast<OMPDeclareMapperDecl>(CombinedInfo.Mappers[I]));
-      assert(MapperFunc && "Expect a valid mapper function is available.");
-    }
+    // Call the corresponding mapper function, or that of the list items of a
+    // clause with an iterator modifier.
+    llvm::Function *MapperFunc =
+        getMapperFunction(MapperCGF, OMPBuilder, CombinedInfo, I);
+    assert((MapperFunc || !CombinedInfo.Mappers[I]) &&
+           "Expect a valid mapper function is available.");
     return MapperFunc;
   };
 

@@ -24553,6 +24553,36 @@ SemaOpenMP::DeclGroupPtrTy SemaOpenMP::ActOnOpenMPDeclareMapperDirective(
   DMD->addDecl(VD);
   DMD->setMapperVarRef(MapperVarRef);
 
+  // The iterators of the map clauses and their counters are variables of the
+  // declare mapper too, so that the mapper function has its own for its loops
+  // (OpenMP 5.2: a list item with an iterator modifier stands for one list
+  // item per iteration). At namespace or class scope they would be variables
+  // with linkage, shared by every call.
+  for (OMPClause *C : ClausesWithImplicit) {
+    auto *MC = dyn_cast<OMPMapClause>(C);
+    if (!MC || !llvm::is_contained(MC->getMapTypeModifiers(),
+                                   OMPC_MAP_MODIFIER_iterator))
+      continue;
+    auto *IE = cast_or_null<OMPIteratorExpr>(MC->getIteratorModifier());
+    if (!IE)
+      continue;
+    for (unsigned I = 0, E = IE->numOfIterators(); I < E; ++I) {
+      Decl *IteratorDecls[] = {IE->getIteratorDecl(I),
+                               IE->getHelper(I).CounterVD};
+      for (Decl *D : IteratorDecls) {
+        if (!D || D->getDeclContext() == DMD)
+          continue;
+        DeclContext *LexicalDC = D->getLexicalDeclContext();
+        if (LexicalDC->containsDecl(D))
+          LexicalDC->removeDecl(D);
+        D->setDeclContext(DMD);
+        D->setLexicalDeclContext(DMD);
+        DMD->addDecl(D);
+        D->invalidateCachedLinkage();
+      }
+    }
+  }
+
   return DeclGroupPtrTy::make(DeclGroupRef(DMD));
 }
 
@@ -24572,15 +24602,14 @@ ExprResult SemaOpenMP::ActOnOpenMPDeclareMapperDirectiveVarDecl(
 }
 
 void SemaOpenMP::ActOnOpenMPIteratorVarDecl(VarDecl *VD) {
-  bool IsGlobalVar =
-      !VD->isLocalVarDecl() && VD->getDeclContext()->isTranslationUnit();
   if (DSAStack->getDeclareMapperVarRef()) {
-    if (IsGlobalVar)
-      SemaRef.Consumer.HandleTopLevelDecl(DeclGroupRef(VD));
+    // The declare mapper takes it (ActOnOpenMPDeclareMapperDirective).
     DSAStack->addIteratorVarDecl(VD);
   } else {
     // Currently, only declare mapper handles global-scope iterator vars.
-    assert(!IsGlobalVar && "Only declare mapper handles TU-scope iterators.");
+    assert((VD->isLocalVarDecl() ||
+            !VD->getDeclContext()->isTranslationUnit()) &&
+           "Only declare mapper handles TU-scope iterators.");
   }
 }
 
@@ -26730,6 +26759,10 @@ ExprResult SemaOpenMP::ActOnOMPIteratorExpr(Scope *S,
         VarDecl::Create(Context, SemaRef.CurContext, StartLoc, D.DeclIdentLoc,
                         D.DeclIdent, DeclTy, TInfo, SC_None);
     VD->setImplicit();
+    // In a declare mapper at class scope, until the declare mapper takes it
+    // (ActOnOpenMPDeclareMapperDirective).
+    if (SemaRef.CurContext->isRecord())
+      VD->setAccess(AS_public);
     if (S) {
       // Check for conflicting previous declaration.
       DeclarationNameInfo NameInfo(VD->getDeclName(), D.DeclIdentLoc);
