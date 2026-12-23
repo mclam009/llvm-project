@@ -80,7 +80,11 @@ kmp_int32 __kmpc_cancel(ident_t *loc_ref, kmp_int32 gtid, kmp_int32 cncl_kind) {
           }
           return 1 /* true */;
         }
-        break;
+        // The team has a request for another construct: the parallel region
+        // and a worksharing construct in it cannot both be cancelled (OpenMP
+        // leaves concurrent cancellation of a region and a nested one
+        // unspecified), so this request is not activated
+        return 0 /* false */;
       }
     case cancel_taskgroup:
       // cancellation requests for a task group
@@ -195,7 +199,12 @@ kmp_int32 __kmpc_cancellationpoint(ident_t *loc_ref, kmp_int32 gtid,
             }
             return 1 /* true */;
           }
-          KMP_ASSERT(0 /* false */);
+          // The request is for another construct: a cancel parallel seen at a
+          // cancellation point of a loop or sections construct, or a cancelled
+          // worksharing construct that this thread has yet to reach seen at a
+          // cancellation point of the parallel region. A cancellation point
+          // checks for the cancellation of its own construct only.
+          return 0 /* false */;
         } else {
           // we do not have a cancellation request pending, so we just
           // ignore this cancellation point
