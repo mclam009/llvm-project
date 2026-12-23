@@ -35,6 +35,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <time.h>
 #endif
 #if KMP_USE_HIER_SCHED
 #include "kmp_dispatch_hier.h"
@@ -1233,9 +1234,6 @@ static shared_worker_team *__kmp_shared_workers_reserve(kmp_root_t *root,
                __kmp_affinity.type == affinity_none ||
                __kmp_affinity.type == affinity_disabled) &&
               __kmp_affinity.num_masks == 0;
-#endif
-#if OMPT_SUPPORT
-  supported = supported && !ompt_enabled.enabled;
 #endif
 #if KMP_STATS_ENABLED
   supported = false;
@@ -6934,6 +6932,69 @@ __kmp_shared_workers_prepare(uint64_t native_id, uint32_t rank,
   return SW_STATUS_OK;
 }
 
+#if OMPT_SUPPORT
+// A borrowed worker is an OpenMP worker thread for the length of its
+// assignment, and an OMPT tool must see it begin and end as one: tools such as
+// Archer set up their per-thread state in ompt_callback_thread_begin. The
+// worker has no __kmp_launch_thread loop, so the events that the loop makes for
+// a native worker are made here. idle_frame is the frame that stays live while
+// the worker waits, as the loop's own frame does for a native worker.
+static void __kmp_shared_workers_ompt_thread_begin(kmp_info_t *this_thr,
+                                                   void *idle_frame) {
+  ompt_data_t *thread_data = &(this_thr->th.ompt_thread_info.thread_data);
+  *thread_data = ompt_data_none;
+
+  this_thr->th.ompt_thread_info.state = ompt_state_overhead;
+  this_thr->th.ompt_thread_info.wait_id = 0;
+  this_thr->th.ompt_thread_info.idle_frame = idle_frame;
+  this_thr->th.ompt_thread_info.parallel_flags = 0;
+  if (ompt_enabled.ompt_callback_thread_begin) {
+    ompt_callbacks.ompt_callback(ompt_callback_thread_begin)(ompt_thread_worker,
+                                                             thread_data);
+  }
+  this_thr->th.ompt_thread_info.state = ompt_state_idle;
+}
+
+// The final wait of a join barrier ends the barrier's sync regions and the
+// worker's implicit task in __kmp_wait_template, unless the wait returns at once
+// because the release came first. A native worker then ends them at the tail of
+// __kmp_fork_barrier; a one-shot worker, whose final wait is on join_go, has no
+// fork barrier, so it ends them here before it ends as a thread.
+static void __kmp_shared_workers_ompt_thread_end(kmp_info_t *this_thr) {
+  ompt_state_t ompt_state = this_thr->th.ompt_thread_info.state;
+  if (ompt_state == ompt_state_wait_barrier_teams ||
+      ompt_state == ompt_state_wait_barrier_implicit_parallel) {
+    int ds_tid = this_thr->th.th_info.ds.ds_tid;
+    ompt_data_t *task_data = &(this_thr->th.ompt_thread_info.task_data);
+    this_thr->th.ompt_thread_info.state = ompt_state_overhead;
+#if OMPT_OPTIONAL
+    ompt_sync_region_t sync_kind = ompt_sync_region_barrier_implicit_parallel;
+    if (this_thr->th.ompt_thread_info.parallel_flags & ompt_parallel_league)
+      sync_kind = ompt_sync_region_barrier_teams;
+    if (ompt_enabled.ompt_callback_sync_region_wait) {
+      ompt_callbacks.ompt_callback(ompt_callback_sync_region_wait)(
+          sync_kind, ompt_scope_end, NULL, task_data, NULL);
+    }
+    if (ompt_enabled.ompt_callback_sync_region) {
+      ompt_callbacks.ompt_callback(ompt_callback_sync_region)(
+          sync_kind, ompt_scope_end, NULL, task_data, NULL);
+    }
+#endif
+    if (ompt_enabled.ompt_callback_implicit_task) {
+      int flags = this_thr->th.ompt_thread_info.parallel_flags;
+      flags = (flags & ompt_parallel_league) ? ompt_task_initial
+                                             : ompt_task_implicit;
+      ompt_callbacks.ompt_callback(ompt_callback_implicit_task)(
+          ompt_scope_end, NULL, task_data, 0, ds_tid, flags);
+    }
+  }
+  if (ompt_enabled.ompt_callback_thread_end) {
+    ompt_callbacks.ompt_callback(ompt_callback_thread_end)(
+        &(this_thr->th.ompt_thread_info.thread_data));
+  }
+}
+#endif // OMPT_SUPPORT
+
 static void __kmp_shared_workers_run(uint64_t native_id, uint32_t rank,
                                      void *opaque) {
   (void)native_id;
@@ -6941,12 +7002,32 @@ static void __kmp_shared_workers_run(uint64_t native_id, uint32_t rank,
   if (!member->prepared || !member->tls_installed)
     __kmp_shared_workers_fail("provider ran an unprepared worker");
   const int gtid = member->thread->th.th_info.ds.ds_gtid;
+#if OMPT_SUPPORT
+  const bool ompt_active = ompt_enabled.enabled;
+  if (ompt_active)
+    __kmp_shared_workers_ompt_thread_begin(member->thread,
+                                           OMPT_GET_FRAME_ADDRESS(0));
+#endif
   __kmp_fork_barrier(gtid, KMP_GTID_DNE);
   __kmp_launch_thread_assignment(member->thread);
   // A native worker services the join's outstanding tasks in its *next*
   // fork wait. A one-shot worker needs the same final spin, but no next fork.
+  // A test can hold the worker back so that join_go is released before the
+  // wait begins, and the wait returns at once.
+  const char *delay = __kmp_shared_workers_getenv(
+      "PARALLEL_LAB_SHARED_WORKERS_TEST_DELAY_FINAL_WAIT_MS");
+  if (delay != nullptr) {
+    const long ms = std::strtol(delay, nullptr, 10);
+    struct timespec pause = {ms / 1000, (ms % 1000) * 1000000};
+    if (ms > 0)
+      nanosleep(&pause, nullptr);
+  }
   kmp_flag_64<> flag(&member->join_go, KMP_BARRIER_STATE_BUMP);
   flag.wait(member->thread, TRUE USE_ITT_BUILD_ARG(NULL));
+#if OMPT_SUPPORT
+  if (ompt_active)
+    __kmp_shared_workers_ompt_thread_end(member->thread);
+#endif
 }
 
 static void __kmp_shared_workers_restore(uint64_t native_id, uint32_t rank,
