@@ -2466,6 +2466,76 @@ static int __kmp_dispatch_next(ident_t *loc, int gtid, kmp_int32 *p_last,
 }
 
 /*!
+Retire the dispatch buffers that cancelled constructs left in use.
+
+A thread that leaves a cancelled loop or sections construct at a cancellation
+point does not make the last __kmp_dispatch_next or __kmpc_next_section call
+that counts it done. A thread that leaves a cancelled parallel region skips the
+worksharing constructs after its cancellation point, which the other threads
+may still run if they have nowait. Either way no thread retires the
+construct's buffer: the next construct that uses the buffer, in this parallel
+region or a later one, would start from the stale counters and steal flags
+(losing iterations or failing the steal_flag assertion), or wait for a
+buffer_index that never advances.
+
+Called by the primary thread once all threads of the team have arrived at the
+barrier that ends a cancelled loop or sections construct, or at the join
+barrier of a cancelled parallel region: any buffer of the parallel region still
+in use then was left by the cancellation. The threads of a cancelled parallel
+region may have started different numbers of constructs, so the buffers are
+those of the constructs before the largest dispatch index of the team. (A
+thread that starts more than __kmp_dispatch_num_buffers such constructs after
+the cancellation still waits for ever in __kmp_dispatch_init, for a buffer
+that no thread retires before the join.)
+*/
+void __kmp_dispatch_retire_cancelled(kmp_info_t *th, kmp_team_t *team) {
+  if (team->t.t_serialized || team->t.t_max_nproc == 1)
+    return; // the constructs of this team do not use the shared buffers
+  kmp_uint32 next = 0; // one past the last construct that any thread started
+  for (int i = 0; i < team->t.t_nproc; ++i)
+    next = KMP_MAX(next, team->t.t_dispatch[i].th_disp_index);
+  kmp_uint32 nbuf = __kmp_dispatch_num_buffers;
+  for (kmp_uint32 index = next > nbuf ? next - nbuf : 0; index < next;
+       ++index) {
+    int idx = index % nbuf;
+    dispatch_shared_info_t volatile *sh = &team->t.t_disp_buffer[idx];
+    if (sh->buffer_index != index)
+      continue; // the construct's last thread retired the buffer
+    KD_TRACE(100, ("__kmp_dispatch_retire_cancelled: T#%d retire buffer %u\n",
+                   __kmp_gtid_from_thread(th), index));
+#if KMP_STATIC_STEAL_ENABLED
+    for (int i = 0; i < team->t.t_nproc; ++i) {
+      kmp_disp_t *disp = &team->t.t_dispatch[i];
+      dispatch_private_info_t *buf = &disp->th_disp_buffer[idx];
+      if (disp->th_disp_index <= index) {
+        // The thread skipped the construct, so its buffer holds an older one;
+        // a thief of a static steal loop may still have taken the buffer's
+        // whole range, as of a thread yet to start (steal_flag THIEF).
+        KMP_ATOMIC_ST_RLX(&buf->steal_flag, UNUSED);
+        continue;
+      }
+      if (buf->schedule != kmp_sch_static_steal)
+        continue;
+      KMP_ATOMIC_ST_RLX(&buf->steal_flag, UNUSED);
+      if (buf->type_size > 4 && buf->u.p64.steal_lock != NULL) {
+        __kmp_destroy_lock(buf->u.p64.steal_lock);
+        __kmp_free(buf->u.p64.steal_lock);
+        buf->u.p64.steal_lock = NULL;
+      }
+    }
+#endif
+    // A loop of 4-byte iterations and a sections construct use the 4-byte
+    // counters, a loop of 8-byte iterations the 8-byte ones; these stores clear
+    // both.
+    sh->u.s64.iteration = 0;
+    sh->u.s64.num_done = 0;
+    sh->u.s64.ordered_iteration = 0;
+    KMP_MB();
+    sh->buffer_index += nbuf;
+  }
+}
+
+/*!
 @ingroup WORK_SHARING
 @param loc  source location information
 @param global_tid  global thread number

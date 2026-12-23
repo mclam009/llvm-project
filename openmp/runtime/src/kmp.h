@@ -3831,6 +3831,7 @@ extern void __kmpc_dispatch_fini_4u(ident_t *loc, kmp_int32 gtid);
 extern void __kmpc_dispatch_fini_8u(ident_t *loc, kmp_int32 gtid);
 
 extern void __kmpc_dispatch_deinit(ident_t *loc, kmp_int32 gtid);
+extern void __kmp_dispatch_retire_cancelled(kmp_info_t *th, kmp_team_t *team);
 
 #ifdef KMP_GOMP_COMPAT
 

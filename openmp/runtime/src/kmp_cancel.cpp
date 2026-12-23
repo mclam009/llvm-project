@@ -260,9 +260,9 @@ kmp_int32 __kmpc_cancel_barrier(ident_t *loc, kmp_int32 gtid) {
       // ensure that threads have checked the flag, when
       // leaving the above barrier
       __kmpc_barrier(loc, gtid);
-      this_team->t.t_cancel_request = cancel_noreq;
-      // the next barrier is the fork/join barrier, which
-      // synchronizes the threads leaving here
+      // the request stays until the region ends: the join barrier, or the
+      // end of a serialized region, resets it once all threads have left,
+      // after retiring the dispatch buffers that they may have left in use
       break;
     case cancel_loop:
     case cancel_sections:

@@ -1975,6 +1975,8 @@ static int __kmp_barrier_template(enum barrier_type bt, int gtid, int is_split,
         // Reset cancellation flag for worksharing constructs
         if (cancel_request == cancel_loop ||
             cancel_request == cancel_sections) {
+          // All threads have left the cancelled construct
+          __kmp_dispatch_retire_cancelled(this_thr, team);
           KMP_ATOMIC_ST_RLX(&team->t.t_cancel_request, cancel_noreq);
         }
       }
@@ -2366,6 +2368,13 @@ void __kmp_join_barrier(int gtid) {
   if (KMP_MASTER_TID(tid)) {
     if (__kmp_tasking_mode != tskm_immediate_exec) {
       __kmp_task_team_wait(this_thr, team USE_ITT_BUILD_ARG(itt_sync_obj));
+    }
+    if (__kmp_omp_cancellation &&
+        KMP_ATOMIC_LD_RLX(&team->t.t_cancel_request) == cancel_parallel) {
+      // All threads have left the cancelled parallel region, and its tasks
+      // are done
+      __kmp_dispatch_retire_cancelled(this_thr, team);
+      KMP_ATOMIC_ST_RLX(&team->t.t_cancel_request, cancel_noreq);
     }
     if (__kmp_display_affinity) {
       KMP_CHECK_UPDATE(team->t.t_display_affinity, 0);

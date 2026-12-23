@@ -655,6 +655,11 @@ void __kmpc_end_serialized_parallel(ident_t *loc, kmp_int32 global_tid) {
   KMP_DEBUG_ASSERT(serial_team->t.t_threads);
   KMP_DEBUG_ASSERT(serial_team->t.t_threads[0] == this_thr);
 
+  // A cancellation of the region ends with it; an enclosing serialized region
+  // runs on the same team and must not see it. (A team that is not serialized
+  // resets it at its join barrier.)
+  KMP_CHECK_UPDATE(serial_team->t.t_cancel_request, cancel_noreq);
+
 #if OMPT_SUPPORT
   if (ompt_enabled.enabled &&
       this_thr->th.ompt_thread_info.state != ompt_state_overhead) {
