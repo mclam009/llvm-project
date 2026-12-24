@@ -1868,6 +1868,12 @@ kmp_int32 __kmp_omp_task(kmp_int32 gtid, kmp_task_t *new_task,
     kmp_info_t *this_thr = __kmp_threads[gtid];
     kmp_team_t *team = this_thr->th.th_team;
     kmp_int32 nthreads = this_thr->th.th_team_nproc;
+    // The fence pairs with the one that a passive thread going to sleep makes
+    // after it sets th_sleep_loc and before it looks for queued tasks again
+    // (__kmp_tasks_found_before_sleep): this loop sees its th_sleep_loc, or
+    // the thread sees the task and stays awake. (A full fence on every
+    // target: KMP_MFENCE is empty on KNC.)
+    std::atomic_thread_fence(std::memory_order_seq_cst);
     for (int i = 0; i < nthreads; ++i) {
       kmp_info_t *thread = team->t.t_threads[i];
       if (thread == this_thr)
@@ -3503,6 +3509,12 @@ static void __kmp_enable_tasking(kmp_task_team_t *task_team,
     // Release any threads sleeping at the barrier, so that they can steal
     // tasks and execute them.  In extra barrier mode, tasks do not sleep
     // at the separate tasking barrier, so this isn't a problem.
+    // __kmp_realloc_task_threads_data has just set tt_found_tasks. The fence
+    // pairs with the one that a thread going to sleep on a condition variable
+    // makes after it sets th_sleep_loc and before it looks at tt_found_tasks
+    // again (__kmp_tasks_found_before_sleep), so that this loop sees its
+    // th_sleep_loc or the thread sees tt_found_tasks and stays awake.
+    std::atomic_thread_fence(std::memory_order_seq_cst);
     for (i = 0; i < nthreads; i++) {
       void *sleep_loc;
       kmp_info_t *thread = threads_data[i].td.td_thr;
@@ -3511,11 +3523,14 @@ static void __kmp_enable_tasking(kmp_task_team_t *task_team,
         continue;
       }
       // Since we haven't locked the thread's suspend mutex lock at this
-      // point, there is a small window where a thread might be putting
-      // itself to sleep, but hasn't set the th_sleep_loc field yet.
-      // To work around this, __kmp_execute_tasks_template() periodically checks
-      // see if other threads are sleeping (using the same random mechanism that
-      // is used for task stealing) and awakens them if they are.
+      // point, a thread might be putting itself to sleep, but hasn't set the
+      // th_sleep_loc field yet; it then sees tt_found_tasks (above), unless it
+      // waits with mwait, or, if it waits passively, it sees the task once it
+      // is queued or the wakeup after the push (__kmp_omp_task) sees its
+      // th_sleep_loc. Also,
+      // __kmp_execute_tasks_template() periodically checks whether other
+      // threads are sleeping (using the same random mechanism that is used
+      // for task stealing) and awakens them if they are.
       if ((sleep_loc = KMP_ATOMIC_LD_RLX(&thread->th.th_sleep_loc)) != NULL) {
         KF_TRACE(50, ("__kmp_enable_tasking: T#%d waking up thread T#%d\n",
                       __kmp_gtid_from_thread(this_thr),
@@ -4346,6 +4361,8 @@ void __kmpc_give_task(kmp_task_t *ptask, kmp_int32 start = 0) {
 
   if (__kmp_dflt_blocktime != KMP_MAX_BLOCKTIME && __kmp_wpolicy_passive) {
     // awake at least one thread to execute given task
+    // (the fence as in __kmp_omp_task)
+    std::atomic_thread_fence(std::memory_order_seq_cst);
     for (int i = 0; i < nthreads; ++i) {
       thread = team->t.t_threads[i];
       if (KMP_ATOMIC_LD_RLX(&thread->th.th_sleep_loc) != NULL) {

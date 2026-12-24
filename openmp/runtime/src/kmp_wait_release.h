@@ -358,6 +358,45 @@ static void __ompt_implicit_task_end(kmp_info_t *this_thr,
 }
 #endif
 
+// Whether a thread that is about to sleep at a barrier must look for tasks
+// again instead. The suspend templates of the condition-variable sleep call it
+// after they set th_sleep_loc. A thread that is not passive waits instead of
+// sleeping once its task team has found tasks (__kmp_wait_template below): the
+// first task sets tt_found_tasks and then wakes the threads whose th_sleep_loc
+// it finds set (__kmp_enable_tasking), so a thread that found no tasks before
+// that store and set th_sleep_loc after that load would sleep with the task
+// queued. A passive thread sleeps whenever it found no task to run, and each
+// task queued after that wakes one thread whose th_sleep_loc it finds set
+// (__kmp_omp_task, __kmpc_give_task), so a thread that looked before the push
+// and set th_sleep_loc after that load would sleep with the task queued: it
+// looks for queued tasks again. The fence (a full one on every target, where
+// KMP_MFENCE is empty on KNC) pairs with the one at each of those wakeups:
+// one of the two threads sees the other's store. (The mwait template,
+// whose wait ends when the flag's cache line is written, does not call this.)
+static inline bool __kmp_tasks_found_before_sleep(kmp_info_t *th) {
+  if (__kmp_tasking_mode == tskm_immediate_exec)
+    return false;
+  std::atomic_thread_fence(std::memory_order_seq_cst);
+  kmp_task_team_t *task_team = th->th.th_task_team;
+  if (task_team == NULL || !TCR_4(task_team->tt.tt_found_tasks))
+    return false;
+  if (!__kmp_wpolicy_passive)
+    return true;
+  // tt_found_tasks is set after tt_threads_data, which it guards. KMP_MB is
+  // empty on x86, not even a compiler barrier.
+  std::atomic_thread_fence(std::memory_order_acquire);
+  if (KMP_ATOMIC_LD_RLX(&task_team->tt.tt_num_task_pri) != 0)
+    return true;
+  kmp_thread_data_t *threads_data =
+      (kmp_thread_data_t *)TCR_PTR(task_team->tt.tt_threads_data);
+  kmp_int32 nthreads = task_team->tt.tt_nproc;
+  for (kmp_int32 i = 0; i < nthreads; ++i) {
+    if (TCR_4(threads_data[i].td.td_deque_ntasks) != 0)
+      return true;
+  }
+  return false;
+}
+
 /* Spin wait loop that first does pause/yield, then sleep. A thread that calls
    __kmp_wait_*  must make certain that another thread calls __kmp_release
    to wake it back up to prevent deadlocks!

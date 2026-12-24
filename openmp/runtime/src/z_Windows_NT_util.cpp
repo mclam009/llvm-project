@@ -391,7 +391,8 @@ static inline void __kmp_suspend_template(int th_gtid, C *flag) {
                " loc(%p)==%u\n",
                th_gtid, flag->get(), (unsigned int)flag->load()));
 
-  if (flag->done_check_val(old_spin) || flag->done_check()) {
+  if (flag->done_check_val(old_spin) || flag->done_check() ||
+      __kmp_tasks_found_before_sleep(th)) {
     flag->unset_sleeping();
     KMP_ATOMIC_ST_RLX(&th->th.th_sleep_loc, (void *)NULL);
     KMP_ATOMIC_ST_RLX(&th->th.th_sleep_loc_type, flag_unset);
