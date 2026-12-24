@@ -4295,9 +4295,9 @@ static void __kmp_initialize_info(kmp_info_t *this_thr, kmp_team_t *team,
   if (__kmp_tasking_mode != tskm_immediate_exec)
     // When tasking is possible, threads are not safe to reap until they are
     // done tasking; this will be set when tasking code is exited in wait
-    this_thr->th.th_reap_state = KMP_NOT_SAFE_TO_REAP;
+    KMP_ATOMIC_ST_RLX(&this_thr->th.th_reap_state, KMP_NOT_SAFE_TO_REAP);
   else // no tasking --> always safe to reap
-    this_thr->th.th_reap_state = KMP_SAFE_TO_REAP;
+    KMP_ATOMIC_ST_RLX(&this_thr->th.th_reap_state, KMP_SAFE_TO_REAP);
   this_thr->th.th_set_proc_bind = proc_bind_default;
 
 #if KMP_AFFINITY_SUPPORTED
@@ -5687,13 +5687,15 @@ void __kmp_free_team(kmp_root_t *root, kmp_team_t *team, kmp_info_t *master) {
       for (f = 1; f < team->t.t_nproc; ++f) {
         KMP_DEBUG_ASSERT(team->t.t_threads[f]);
         kmp_info_t *th = team->t.t_threads[f];
-        volatile kmp_uint32 *state = &th->th.th_reap_state;
-        while (*state != KMP_SAFE_TO_REAP) {
+        // Acquire: what the thread did with its task team before it stored
+        // KMP_SAFE_TO_REAP happens before the task team is freed below.
+        while (KMP_ATOMIC_LD_ACQ(&th->th.th_reap_state) != KMP_SAFE_TO_REAP) {
 #if KMP_OS_WINDOWS
           // On Windows a thread can be killed at any time, check this
           DWORD ecode;
           if (!__kmp_is_thread_alive(th, &ecode)) {
-            *state = KMP_SAFE_TO_REAP; // reset the flag for dead thread
+            // reset the flag for dead thread
+            KMP_ATOMIC_ST_RLX(&th->th.th_reap_state, KMP_SAFE_TO_REAP);
             break;
           }
 #endif
@@ -5878,7 +5880,7 @@ void __kmp_free_thread(kmp_info_t *this_th) {
     balign[b].bb.leaf_kids = 0;
   }
   this_th->th.th_task_state = 0;
-  this_th->th.th_reap_state = KMP_SAFE_TO_REAP;
+  KMP_ATOMIC_ST_RLX(&this_th->th.th_reap_state, KMP_SAFE_TO_REAP);
 
   /* put thread back on the free pool */
   TCW_PTR(this_th->th.th_team, NULL);
@@ -6393,7 +6395,8 @@ static void __kmp_internal_end(bool keep_tool) {
       kmp_info_t *thread = CCAST(kmp_info_t *, __kmp_thread_pool);
       __kmp_thread_pool = thread->th.th_next_pool;
       // Reap it.
-      KMP_DEBUG_ASSERT(thread->th.th_reap_state == KMP_SAFE_TO_REAP);
+      KMP_DEBUG_ASSERT(KMP_ATOMIC_LD_RLX(&thread->th.th_reap_state) ==
+                       KMP_SAFE_TO_REAP);
       thread->th.th_next_pool = NULL;
       thread->th.th_in_pool = FALSE;
       __kmp_reap_thread(thread, 0);

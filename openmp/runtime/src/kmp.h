@@ -3034,8 +3034,11 @@ typedef struct KMP_ALIGN_CACHE kmp_base_info {
   kmp_task_team_t *th_task_team; // Task team struct
   kmp_taskdata_t *th_current_task; // Innermost Task being executed
   kmp_uint8 th_task_state; // alternating 0/1 for task team identification
-  kmp_uint32 th_reap_state; // Non-zero indicates thread is not
-  // tasking, thus safe to reap
+  // Non-zero indicates thread is not tasking, thus safe to reap. The thread
+  // stores KMP_SAFE_TO_REAP with release when it has no task of its task team
+  // to run, and __kmp_free_team loads it with acquire before it frees the task
+  // teams.
+  std::atomic<kmp_uint32> th_reap_state;
 
   /* More stuff for keeping track of active/sleeping threads (this part is
      written by the worker thread) */

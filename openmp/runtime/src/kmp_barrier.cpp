@@ -308,10 +308,10 @@ static void __kmp_dist_barrier_gather(
                   this_thr, gtid, (kmp_atomic_flag_64<> *)NULL, FALSE,
                   &tasks_completed USE_ITT_BUILD_ARG(itt_sync_obj), 0);
             } else
-              this_thr->th.th_reap_state = KMP_SAFE_TO_REAP;
+              KMP_ATOMIC_ST_REL(&this_thr->th.th_reap_state, KMP_SAFE_TO_REAP);
           }
         } else {
-          this_thr->th.th_reap_state = KMP_SAFE_TO_REAP;
+          KMP_ATOMIC_ST_REL(&this_thr->th.th_reap_state, KMP_SAFE_TO_REAP);
         } // if
       }
       if (TCR_4(__kmp_global.g.g_done)) {
@@ -319,8 +319,9 @@ static void __kmp_dist_barrier_gather(
           __kmp_abort_thread();
         break;
       } else if (__kmp_tasking_mode != tskm_immediate_exec &&
-                 this_thr->th.th_reap_state == KMP_SAFE_TO_REAP) {
-        this_thr->th.th_reap_state = KMP_NOT_SAFE_TO_REAP;
+                 KMP_ATOMIC_LD_RLX(&this_thr->th.th_reap_state) ==
+                     KMP_SAFE_TO_REAP) {
+        KMP_ATOMIC_ST_RLX(&this_thr->th.th_reap_state, KMP_NOT_SAFE_TO_REAP);
       }
     } while (threads_pending > 0);
     // Acquire: now that all monitored stillNeed=0 stores are observed, make the
@@ -363,10 +364,10 @@ static void __kmp_dist_barrier_gather(
                   this_thr, gtid, (kmp_atomic_flag_64<> *)NULL, FALSE,
                   &tasks_completed USE_ITT_BUILD_ARG(itt_sync_obj), 0);
             } else
-              this_thr->th.th_reap_state = KMP_SAFE_TO_REAP;
+              KMP_ATOMIC_ST_REL(&this_thr->th.th_reap_state, KMP_SAFE_TO_REAP);
           }
         } else {
-          this_thr->th.th_reap_state = KMP_SAFE_TO_REAP;
+          KMP_ATOMIC_ST_REL(&this_thr->th.th_reap_state, KMP_SAFE_TO_REAP);
         } // if
       }
       if (TCR_4(__kmp_global.g.g_done)) {
@@ -374,8 +375,9 @@ static void __kmp_dist_barrier_gather(
           __kmp_abort_thread();
         break;
       } else if (__kmp_tasking_mode != tskm_immediate_exec &&
-                 this_thr->th.th_reap_state == KMP_SAFE_TO_REAP) {
-        this_thr->th.th_reap_state = KMP_NOT_SAFE_TO_REAP;
+                 KMP_ATOMIC_LD_RLX(&this_thr->th.th_reap_state) ==
+                     KMP_SAFE_TO_REAP) {
+        KMP_ATOMIC_ST_RLX(&this_thr->th.th_reap_state, KMP_NOT_SAFE_TO_REAP);
       }
     } while (threads_pending > 0);
     // Acquire: pair with the group leaders' releasing stillNeed=0 stores.

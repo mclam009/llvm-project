@@ -584,7 +584,7 @@ final_spin=FALSE)
                 this_thr, th_gtid, final_spin,
                 &tasks_completed USE_ITT_BUILD_ARG(itt_sync_obj), 0);
           } else
-            this_thr->th.th_reap_state = KMP_SAFE_TO_REAP;
+            KMP_ATOMIC_ST_REL(&this_thr->th.th_reap_state, KMP_SAFE_TO_REAP);
         } else {
           KMP_DEBUG_ASSERT(!KMP_MASTER_TID(this_thr->th.th_info.ds.ds_tid));
 #if OMPT_SUPPORT
@@ -593,10 +593,10 @@ final_spin=FALSE)
             __ompt_implicit_task_end(this_thr, ompt_entry_state, tId);
 #endif
           this_thr->th.th_task_team = NULL;
-          this_thr->th.th_reap_state = KMP_SAFE_TO_REAP;
+          KMP_ATOMIC_ST_REL(&this_thr->th.th_reap_state, KMP_SAFE_TO_REAP);
         }
       } else {
-        this_thr->th.th_reap_state = KMP_SAFE_TO_REAP;
+        KMP_ATOMIC_ST_REL(&this_thr->th.th_reap_state, KMP_SAFE_TO_REAP);
       } // if
     } // if
 
@@ -711,8 +711,9 @@ final_spin=FALSE)
         __kmp_abort_thread();
       break;
     } else if (__kmp_tasking_mode != tskm_immediate_exec &&
-               this_thr->th.th_reap_state == KMP_SAFE_TO_REAP) {
-      this_thr->th.th_reap_state = KMP_NOT_SAFE_TO_REAP;
+               KMP_ATOMIC_LD_RLX(&this_thr->th.th_reap_state) ==
+                   KMP_SAFE_TO_REAP) {
+      KMP_ATOMIC_ST_RLX(&this_thr->th.th_reap_state, KMP_NOT_SAFE_TO_REAP);
     }
     // TODO: If thread is done with work and times out, disband/free
   }
