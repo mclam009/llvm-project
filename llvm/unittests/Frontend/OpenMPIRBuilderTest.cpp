@@ -8865,6 +8865,95 @@ TEST_F(OpenMPIRBuilderTest, CancellationExitCallback) {
                 omp::RuntimeFunction::OMPRTL___kmpc_end_taskgroup));
 }
 
+// In a parallel region with a cancel construct, a barrier in the body of a
+// scope is a cancellation point of the region, as the scope's own barrier is: a
+// thread that leaves the region from it finalizes the scope (MLIR frees the
+// scope's private copies there) on its way to the region's finalization. It
+// was a plain __kmpc_barrier, at which a thread could wait for ever for a
+// thread that had left the region.
+TEST_F(OpenMPIRBuilderTest, ScopeBodyBarrierCancellableParallel) {
+  using InsertPointTy = OpenMPIRBuilder::InsertPointTy;
+  OpenMPIRBuilder OMPBuilder(*M);
+  OMPBuilder.initialize();
+  F->setName("func");
+  IRBuilder<> Builder(BB);
+  OpenMPIRBuilder::LocationDescription Loc({Builder.saveIP(), DL});
+
+  BasicBlock *CBB = BasicBlock::Create(Ctx, "", F);
+  new UnreachableInst(Ctx, CBB);
+  auto ParallelFiniCB = [&](InsertPointTy IP) {
+    ASSERT_NE(IP.getBlock(), nullptr);
+    ASSERT_EQ(IP.getBlock()->end(), IP.getPoint());
+    UncondBrInst::Create(CBB, IP.getBlock());
+  };
+  OMPBuilder.pushFinalizationCB(
+      {FINICB_WRAPPER(ParallelFiniCB), OMPD_parallel, true});
+
+  auto BodyGenCB = [&](InsertPointTy AllocaIP, InsertPointTy CodeGenIP,
+                       ArrayRef<BasicBlock *> DeallocBlocks) -> Error {
+    Builder.restoreIP(CodeGenIP);
+    OpenMPIRBuilder::InsertPointOrErrorTy BarrierIP =
+        OMPBuilder.createBarrier(Builder.saveIP(), OMPD_barrier);
+    if (!BarrierIP)
+      return BarrierIP.takeError();
+    Builder.restoreIP(*BarrierIP);
+    createPrintfCall(Builder, "after the barrier\\n", {});
+    return Error::success();
+  };
+  SmallVector<CallInst *> FiniCalls;
+  auto FiniCB = [&](InsertPointTy IP) -> Error {
+    IRBuilder<>::InsertPointGuard IPG(Builder);
+    Builder.restoreIP(IP);
+    FiniCalls.push_back(createPrintfCall(Builder, "scope fini\\n", {}));
+    return Error::success();
+  };
+
+  ASSERT_EXPECTED_INIT(
+      InsertPointTy, AfterIP,
+      OMPBuilder.createScope(Loc, BodyGenCB, FiniCB, /*IsNowait=*/false));
+  // The scope leaves the region's entry on top.
+  ASSERT_EQ(OMPBuilder.FinalizationStack.size(), 1U);
+  OMPBuilder.popFinalizationCB();
+  Builder.restoreIP(AfterIP);
+  Builder.CreateRetVoid();
+  OMPBuilder.finalize();
+  EXPECT_FALSE(verifyModule(*M, &errs()));
+
+  // Both barriers are cancellation points of the region.
+  SmallVector<CallInst *> PlainBarriers;
+  findCalls(F, omp::RuntimeFunction::OMPRTL___kmpc_barrier, OMPBuilder,
+            PlainBarriers);
+  EXPECT_TRUE(PlainBarriers.empty());
+  SmallVector<CallInst *> Barriers;
+  findCalls(F, omp::RuntimeFunction::OMPRTL___kmpc_cancel_barrier, OMPBuilder,
+            Barriers);
+  ASSERT_EQ(Barriers.size(), 2U);
+
+  // The cancellation block of the scope's barrier goes to the region's
+  // finalization; that of the barrier in the body to a block that finalizes
+  // the scope and goes on to the region's finalization. The normal exit of the
+  // scope finalizes it too.
+  BasicBlock *RegionFiniBB = nullptr;
+  BasicBlock *ScopeFiniBB = nullptr;
+  for (CallInst *Barrier : Barriers) {
+    auto *Br = dyn_cast<CondBrInst>(Barrier->getParent()->getTerminator());
+    ASSERT_NE(Br, nullptr);
+    BasicBlock *Next = Br->getSuccessor(1)->getUniqueSuccessor();
+    ASSERT_NE(Next, nullptr);
+    if (Next->getUniqueSuccessor() == CBB)
+      RegionFiniBB = Next;
+    else
+      ScopeFiniBB = Next;
+  }
+  ASSERT_NE(RegionFiniBB, nullptr);
+  ASSERT_NE(ScopeFiniBB, nullptr);
+  EXPECT_EQ(ScopeFiniBB->getUniqueSuccessor(), RegionFiniBB);
+  ASSERT_EQ(FiniCalls.size(), 2U);
+  EXPECT_TRUE(llvm::any_of(FiniCalls, [&](CallInst *Call) {
+    return Call->getParent() == ScopeFiniBB;
+  }));
+}
+
 // This test ensures loop fusion does not leave orphaned non-entry blocks.
 // It's a regression test for SmallPtrSet::remove_if behavior change from
 // #197637.

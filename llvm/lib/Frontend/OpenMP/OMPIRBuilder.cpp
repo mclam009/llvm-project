@@ -7809,10 +7809,37 @@ OpenMPIRBuilder::createScope(const LocationDescription &Loc,
   if (!updateToLocation(Loc))
     return Loc.IP;
 
+  // In a parallel region with a cancel construct, the barriers in the body,
+  // and the implicit barriers of its worksharing constructs, are cancellation
+  // points of the region, from which the threads of a cancelled region leave
+  // the scope for the region's finalization. While the body is generated,
+  // push a finalization entry for the region on top of the scope's own, so
+  // that these threads finalize the scope on their way out.
+  bool LeaveOnCancel = isLastFinalizationInfoCancellable(OMPD_parallel);
+  size_t RegionIndex = LeaveOnCancel ? FinalizationStack.size() - 1 : 0;
+  auto CancelFiniCB = [&, RegionIndex](InsertPointTy IP) -> Error {
+    IRBuilderBase::InsertPointGuard IPG(Builder);
+    Builder.restoreIP(IP);
+    if (Error Err = FinalizationStack[RegionIndex].createExitBranch(Builder))
+      return Err;
+    Instruction *Term = Builder.GetInsertBlock()->getTerminator();
+    return FiniCB(InsertPointTy(Term->getParent(), Term->getIterator()));
+  };
+  auto BodyGenCBWrapper = [&](InsertPointTy AllocaIP, InsertPointTy CodeGenIP,
+                              ArrayRef<BasicBlock *> DeallocBlocks) -> Error {
+    if (!LeaveOnCancel)
+      return BodyGenCB(AllocaIP, CodeGenIP, DeallocBlocks);
+    FinalizationStack.push_back(
+        {CancelFiniCB, OMPD_parallel, /*IsCancellable=*/true});
+    Error Err = BodyGenCB(AllocaIP, CodeGenIP, DeallocBlocks);
+    FinalizationStack.pop_back();
+    return Err;
+  };
+
   // All threads execute the scope body — no conditional entry.
   InsertPointOrErrorTy AfterIP = EmitOMPInlinedRegion(
       Directive::OMPD_scope, /*EntryCall=*/nullptr, /*ExitCall=*/nullptr,
-      BodyGenCB, FiniCB, /*Conditional=*/false, /*HasFinalize=*/true,
+      BodyGenCBWrapper, FiniCB, /*Conditional=*/false, /*HasFinalize=*/true,
       /*IsCancellable=*/false);
   if (!AfterIP)
     return AfterIP.takeError();

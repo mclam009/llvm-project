@@ -614,9 +614,9 @@ public:
     /// cancelled construct (think C++ destructors). If set, it is called in
     /// place of the branch to the finalization block from each cancellation
     /// point of the construct, and from the finalization of an entry above
-    /// this one that goes on through createExitBranch (a taskgroup's), with
-    /// the insertion point at the end of an unterminated block; it must
-    /// terminate the block with control flow that leads to
+    /// this one that goes on through createExitBranch (a taskgroup's or a
+    /// scope's), with the insertion point at the end of an unterminated block;
+    /// it must terminate the block with control flow that leads to
     /// createExitBranch(Builder, /*UseExitCB=*/false), or to the ExitCB that
     /// it replaced. Entries above this one that branch to its finalization
     /// block directly (a section's in createSection, the pass-through entries
