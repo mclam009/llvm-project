@@ -2964,8 +2964,39 @@ OpenMPIRBuilder::InsertPointOrErrorTy OpenMPIRBuilder::createTaskgroup(
   createRuntimeFunctionCall(TaskgroupFn, {Ident, ThreadID});
 
   BasicBlock *TaskgroupExitBB = splitBB(Builder, true, "taskgroup.exit");
+
+  // In a parallel region with a cancel construct, the barriers in the body,
+  // and the implicit barriers of its worksharing constructs, are cancellation
+  // points of the region, from which the threads of a cancelled region leave
+  // the taskgroup for the region's finalization. Push a finalization entry for
+  // the region on top of the region's own, so that these threads end the
+  // taskgroup on their way out.
+  bool EndOnCancel = isLastFinalizationInfoCancellable(OMPD_parallel);
+  if (EndOnCancel) {
+    size_t RegionIndex = FinalizationStack.size() - 1;
+    auto FiniCB = [this, RegionIndex, Ident,
+                   ThreadID](InsertPointTy IP) -> Error {
+      IRBuilderBase::InsertPointGuard IPG(Builder);
+      Builder.restoreIP(IP);
+      Expected<BasicBlock *> RegionFiniBB =
+          FinalizationStack[RegionIndex].getFiniBB(Builder);
+      if (!RegionFiniBB)
+        return RegionFiniBB.takeError();
+      Builder.SetInsertPoint(Builder.CreateBr(*RegionFiniBB));
+      createRuntimeFunctionCall(
+          getOrCreateRuntimeFunctionPtr(OMPRTL___kmpc_end_taskgroup),
+          {Ident, ThreadID});
+      return Error::success();
+    };
+    FinalizationStack.push_back(
+        {FiniCB, OMPD_parallel, /*IsCancellable=*/true});
+  }
+
   if (Error Err = BodyGenCB(AllocaIP, Builder.saveIP(), DeallocBlocks))
     return Err;
+
+  if (EndOnCancel)
+    FinalizationStack.pop_back();
 
   Builder.SetInsertPoint(TaskgroupExitBB);
   // Emit the @__kmpc_end_taskgroup runtime call to end the taskgroup
