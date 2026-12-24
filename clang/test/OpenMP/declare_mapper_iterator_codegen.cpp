@@ -6,7 +6,12 @@
 // RUN: %clang_cc1 -verify -fopenmp -fopenmp-version=52 -fopenmp-targets=x86_64-unknown-linux-gnu -x c++ -std=c++17 -triple x86_64-unknown-linux-gnu -emit-llvm -femit-all-decls -disable-llvm-passes %s -o - | FileCheck %s
 // RUN: %clang_cc1 -fopenmp -fopenmp-version=52 -fopenmp-targets=x86_64-unknown-linux-gnu -x c++ -std=c++17 -triple x86_64-unknown-linux-gnu -emit-pch -femit-all-decls -disable-llvm-passes -o %t %s
 // RUN: %clang_cc1 -fopenmp -fopenmp-version=52 -fopenmp-targets=x86_64-unknown-linux-gnu -x c++ -std=c++17 -triple x86_64-unknown-linux-gnu -femit-all-decls -disable-llvm-passes -include-pch %t -verify %s -emit-llvm -o - | FileCheck %s
+// RUN: %clang_cc1 -fopenmp -fopenmp-version=52 -fopenmp-targets=nvptx64-nvidia-cuda -x c++ -std=c++17 -triple x86_64-unknown-linux-gnu -emit-llvm-bc -disable-llvm-passes %s -o %t-host.bc
+// RUN: %clang_cc1 -verify -fopenmp -fopenmp-version=52 -fopenmp-is-target-device -fopenmp-host-ir-file-path %t-host.bc -x c++ -std=c++17 -triple nvptx64-nvidia-cuda -aux-triple x86_64-unknown-linux-gnu -emit-llvm -disable-llvm-passes %s -o - | FileCheck --check-prefix DEVICE --implicit-check-not=omp_mapper %s
 // expected-no-diagnostics
+
+// The device compilation does not emit the mappers, also the one at class scope.
+// DEVICE: target triple = "nvptx64-nvidia-cuda"
 
 #ifndef HEADER
 #define HEADER

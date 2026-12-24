@@ -12270,8 +12270,10 @@ void CGOpenMPRuntime::registerTargetGlobalVariable(const VarDecl *VD,
 }
 
 bool CGOpenMPRuntime::emitTargetGlobal(GlobalDecl GD) {
-  if (isa<FunctionDecl>(GD.getDecl()) ||
-      isa<OMPDeclareReductionDecl>(GD.getDecl()))
+  // A declare reduction or a declare mapper at class scope comes here, as
+  // the functions it stands for: no variable.
+  if (isa<FunctionDecl, OMPDeclareReductionDecl, OMPDeclareMapperDecl>(
+          GD.getDecl()))
     return emitTargetFunctions(GD);
 
   return emitTargetGlobalVariable(GD);
