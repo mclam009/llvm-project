@@ -2488,6 +2488,19 @@ void CGOpenMPRuntime::emitBarrierCall(CodeGenFunction &CGF, SourceLocation Loc,
   // thread_id);
   llvm::Value *Args[] = {emitUpdateLocation(CGF, Loc, Flags),
                          getThreadID(CGF, Loc)};
+  // A barrier is a cancellation point of the innermost enclosing parallel
+  // region. Taskgroup, target data and scope constructs can enclose a barrier,
+  // but a barrier does not see the cancellation of a taskgroup: look past their
+  // inlined regions to the region that encloses them.
+  while (auto *InlinedInfo =
+             dyn_cast_or_null<CGOpenMPInlinedRegionInfo>(OMPRegionInfo)) {
+    if (InlinedInfo->getDirectiveKind() != OMPD_taskgroup &&
+        InlinedInfo->getDirectiveKind() != OMPD_target_data &&
+        InlinedInfo->getDirectiveKind() != OMPD_scope)
+      break;
+    OMPRegionInfo =
+        dyn_cast_or_null<CGOpenMPRegionInfo>(InlinedInfo->getOldCSI());
+  }
   if (OMPRegionInfo) {
     if (!ForceSimpleCall && OMPRegionInfo->hasCancel()) {
       llvm::Value *Result = CGF.EmitRuntimeCall(
