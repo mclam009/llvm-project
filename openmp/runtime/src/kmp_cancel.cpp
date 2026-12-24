@@ -8,6 +8,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "kmp.h"
+#include "kmp_error.h"
 #include "kmp_i18n.h"
 #include "kmp_io.h"
 #include "kmp_str.h"
@@ -272,44 +273,80 @@ kmp_int32 __kmpc_cancel_barrier(ident_t *loc, kmp_int32 gtid) {
 
   KMP_DEBUG_ASSERT(__kmp_get_gtid() == gtid);
 
-  // call into the standard barrier
-  __kmpc_barrier(loc, gtid);
+  if (!__kmp_omp_cancellation) {
+    // call into the standard barrier
+    __kmpc_barrier(loc, gtid);
+    return 0 /* false */;
+  }
 
-  // if cancellation is active, check cancellation flag
-  if (__kmp_omp_cancellation) {
-    // depending on which construct to cancel, check the flag and
-    // reset the flag
-    switch (KMP_ATOMIC_LD_RLX(&(this_team->t.t_cancel_request))) {
-    case cancel_parallel:
-      ret = 1;
-      // ensure that threads have checked the flag, when
-      // leaving the above barrier
-      __kmpc_barrier(loc, gtid);
-      // the request stays until the region ends: the join barrier, or the
-      // end of a serialized region, resets it once all threads have left,
-      // after retiring the dispatch buffers that they may have left in use
-      break;
-    case cancel_loop:
-    case cancel_sections:
-      ret = 1;
-      // ensure that threads have checked the flag, when
-      // leaving the above barrier
-      __kmpc_barrier(loc, gtid);
-      this_team->t.t_cancel_request = cancel_noreq;
-      // synchronize the threads again to make sure we do not have any run-away
-      // threads that cause a race on the cancellation flag
-      __kmpc_barrier(loc, gtid);
-      break;
-    case cancel_taskgroup:
-      // this case should not occur
-      KMP_ASSERT(0 /* false */);
-      break;
-    case cancel_noreq:
-      // do nothing
-      break;
-    default:
-      KMP_ASSERT(0 /* false */);
+  // A thread of a cancelled parallel region leaves for its end without
+  // arriving here, so that it meets the threads that have already reached the
+  // region's join barrier there. The barrier below cannot complete without
+  // that thread, and its waiting threads leave when they see the request.
+  if (KMP_ATOMIC_LD_RLX(&this_team->t.t_cancel_request) == cancel_parallel)
+    return 1 /* true */;
+
+  // As __kmpc_barrier does, but with a barrier that the cancellation of the
+  // region ends
+  if (!TCR_4(__kmp_init_parallel))
+    __kmp_parallel_initialize();
+  __kmp_resume_if_soft_paused();
+  if (__kmp_env_consistency_check) {
+    if (loc == 0) {
+      KMP_WARNING(ConstructIdentInvalid);
     }
+    __kmp_check_barrier(gtid, ct_barrier, loc);
+  }
+#if OMPT_SUPPORT
+  ompt_frame_t *ompt_frame;
+  if (ompt_enabled.enabled) {
+    __ompt_get_task_info_internal(0, NULL, NULL, &ompt_frame, NULL, NULL);
+    if (ompt_frame->enter_frame.ptr == NULL)
+      ompt_frame->enter_frame.ptr = OMPT_GET_FRAME_ADDRESS(0);
+  }
+  OMPT_STORE_RETURN_ADDRESS(gtid);
+#endif
+  this_thr->th.th_ident = loc;
+  int cancelled = __kmp_barrier_cancellable(gtid);
+#if OMPT_SUPPORT && OMPT_OPTIONAL
+  if (ompt_enabled.enabled) {
+    ompt_frame->enter_frame = ompt_data_none;
+  }
+#endif
+  if (cancelled)
+    return 1 /* true */;
+
+  // depending on which construct to cancel, check the flag and
+  // reset the flag
+  switch (KMP_ATOMIC_LD_RLX(&(this_team->t.t_cancel_request))) {
+  case cancel_parallel:
+    // requested after the barrier completed: the other threads leave at their
+    // next cancellation point, or meet this one at the join barrier. The
+    // request stays until the region ends: the join barrier, or the end of a
+    // serialized region, resets it once all threads have left, after retiring
+    // the dispatch buffers that they may have left in use
+    ret = 1;
+    break;
+  case cancel_loop:
+  case cancel_sections:
+    ret = 1;
+    // ensure that threads have checked the flag, when
+    // leaving the above barrier
+    __kmpc_barrier(loc, gtid);
+    this_team->t.t_cancel_request = cancel_noreq;
+    // synchronize the threads again to make sure we do not have any run-away
+    // threads that cause a race on the cancellation flag
+    __kmpc_barrier(loc, gtid);
+    break;
+  case cancel_taskgroup:
+    // this case should not occur
+    KMP_ASSERT(0 /* false */);
+    break;
+  case cancel_noreq:
+    // do nothing
+    break;
+  default:
+    KMP_ASSERT(0 /* false */);
   }
 
   return ret;

@@ -756,8 +756,19 @@ static bool __kmp_linear_barrier_release_template(
                   gtid, &thr_bar->b_go, KMP_BARRIER_STATE_BUMP));
     if (cancellable) {
       kmp_flag_64<true, false> flag(&thr_bar->b_go, KMP_BARRIER_STATE_BUMP);
-      if (flag.wait(this_thr, TRUE USE_ITT_BUILD_ARG(itt_sync_obj)))
-        return true;
+      if (flag.wait(this_thr, TRUE USE_ITT_BUILD_ARG(itt_sync_obj))) {
+        // The wait saw the cancellation of the region before its release. The
+        // barrier is cancelled only if it cannot complete: the thread that
+        // made the request never arrives. If the primary thread has completed
+        // the gather, the request came from a thread that it has released
+        // already, and it releases this thread too, so wait for that.
+        kmp_balign_team_t *team_bar = &this_thr->th.th_team->t.t_bar[bt];
+        if (TCR_8(team_bar->b_arrived) !=
+            (thr_bar->b_arrived & ~KMP_BARRIER_SLEEP_STATE))
+          return true;
+        kmp_flag_64<> released(&thr_bar->b_go, KMP_BARRIER_STATE_BUMP);
+        released.wait(this_thr, TRUE USE_ITT_BUILD_ARG(itt_sync_obj));
+      }
     } else {
       kmp_flag_64<> flag(&thr_bar->b_go, KMP_BARRIER_STATE_BUMP);
       flag.wait(this_thr, TRUE USE_ITT_BUILD_ARG(itt_sync_obj));
@@ -2148,25 +2159,31 @@ int __kmp_barrier(enum barrier_type bt, int gtid, int is_split,
                                   reduce);
 }
 
+// A plain barrier that the threads waiting in it leave when the parallel region
+// is cancelled: it completes only if no thread of the team leaves for the end
+// of the region instead of arriving. Returns 1 if cancelled, 0 otherwise.
+int __kmp_barrier_cancellable(int gtid) {
+  int cancelled = __kmp_barrier_template<true>(bs_plain_barrier, gtid, FALSE, 0,
+                                               NULL, NULL);
+  if (cancelled) {
+    int tid = __kmp_tid_from_gtid(gtid);
+    kmp_info_t *this_thr = __kmp_threads[gtid];
+    if (KMP_MASTER_TID(tid)) {
+      // Primary thread does not need to revert anything
+    } else {
+      // Workers need to revert their private b_arrived flag
+      this_thr->th.th_bar[bs_plain_barrier].bb.b_arrived -=
+          KMP_BARRIER_STATE_BUMP;
+    }
+  }
+  return cancelled;
+}
+
 #if defined(KMP_GOMP_COMPAT)
 // Returns 1 if cancelled, 0 otherwise
 int __kmp_barrier_gomp_cancel(int gtid) {
-  if (__kmp_omp_cancellation) {
-    int cancelled = __kmp_barrier_template<true>(bs_plain_barrier, gtid, FALSE,
-                                                 0, NULL, NULL);
-    if (cancelled) {
-      int tid = __kmp_tid_from_gtid(gtid);
-      kmp_info_t *this_thr = __kmp_threads[gtid];
-      if (KMP_MASTER_TID(tid)) {
-        // Primary thread does not need to revert anything
-      } else {
-        // Workers need to revert their private b_arrived flag
-        this_thr->th.th_bar[bs_plain_barrier].bb.b_arrived -=
-            KMP_BARRIER_STATE_BUMP;
-      }
-    }
-    return cancelled;
-  }
+  if (__kmp_omp_cancellation)
+    return __kmp_barrier_cancellable(gtid);
   __kmp_barrier(bs_plain_barrier, gtid, FALSE, 0, NULL, NULL);
   return FALSE;
 }
