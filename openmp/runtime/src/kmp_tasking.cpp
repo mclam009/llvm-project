@@ -864,8 +864,12 @@ static void __kmp_task_finish(kmp_int32 gtid, kmp_task_t *task,
      placed here, since at this point other tasks might have been released
      hence overlapping the destructor invocations with some other work in the
      released tasks.  The OpenMP spec is not specific on when the destructors
-     are invoked, so we should be free to choose. */
-  if (UNLIKELY(taskdata->td_flags.destructors_thunk)) {
+     are invoked, so we should be free to choose. A target task whose device
+     operations are still pending is enqueued again below, and finishes again
+     each time its async handle has been queried: its destructors run once,
+     when the handle has been cleared. */
+  if (UNLIKELY(taskdata->td_flags.destructors_thunk) &&
+      taskdata->td_target_data.async_handle == NULL) {
     kmp_routine_entry_t destr_thunk = task->data1.destructors;
     KMP_ASSERT(destr_thunk);
     destr_thunk(gtid, task);
