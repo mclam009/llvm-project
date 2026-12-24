@@ -1601,6 +1601,47 @@ inlineOmpRegionCleanup(llvm::SmallVectorImpl<Region *> &cleanupRegions,
   return success();
 }
 
+/// Inline the cleanup regions of the reductions of \p op for their private
+/// copies \p privateReductionVariables, and free those in device shared memory.
+template <class OP>
+static LogicalResult
+cleanupReductionVars(OP op, llvm::IRBuilderBase &builder,
+                     LLVM::ModuleTranslation &moduleTranslation,
+                     SmallVectorImpl<omp::DeclareReductionOp> &reductionDecls,
+                     ArrayRef<llvm::Value *> privateReductionVariables) {
+  llvm::OpenMPIRBuilder *ompBuilder = moduleTranslation.getOpenMPBuilder();
+  SmallVector<Region *> reductionRegions;
+  llvm::transform(reductionDecls, std::back_inserter(reductionRegions),
+                  [](omp::DeclareReductionOp reductionDecl) {
+                    return &reductionDecl.getCleanupRegion();
+                  });
+  LogicalResult result = inlineOmpRegionCleanup(
+      reductionRegions, privateReductionVariables, moduleTranslation, builder,
+      "omp.reduction.cleanup");
+
+  bool useDeviceSharedMem = omp::opInSharedDeviceContext(*op);
+  if (useDeviceSharedMem) {
+    for (auto [var, reductionDecl] :
+         llvm::zip_equal(privateReductionVariables, reductionDecls))
+      ompBuilder->createOMPFreeShared(
+          builder, var, moduleTranslation.convertType(reductionDecl.getType()));
+  }
+
+  return result;
+}
+
+/// Whether cleanupReductionVars emits any code for the reductions of \p op.
+static bool
+reductionVarsNeedCleanup(Operation &op,
+                         ArrayRef<omp::DeclareReductionOp> reductionDecls) {
+  if (reductionDecls.empty())
+    return false;
+  return omp::opInSharedDeviceContext(op) ||
+         llvm::any_of(reductionDecls, [](omp::DeclareReductionOp decl) {
+           return !decl.getCleanupRegion().empty();
+         });
+}
+
 // TODO: not used by ParallelOp
 template <class OP>
 static LogicalResult createReductionsAndCleanup(
@@ -1657,24 +1698,8 @@ static LogicalResult createReductionsAndCleanup(
   builder.restoreIP(afterIP);
 
   // after the construct, deallocate private reduction variables
-  SmallVector<Region *> reductionRegions;
-  llvm::transform(reductionDecls, std::back_inserter(reductionRegions),
-                  [](omp::DeclareReductionOp reductionDecl) {
-                    return &reductionDecl.getCleanupRegion();
-                  });
-  LogicalResult result = inlineOmpRegionCleanup(
-      reductionRegions, privateReductionVariables, moduleTranslation, builder,
-      "omp.reduction.cleanup");
-
-  bool useDeviceSharedMem = omp::opInSharedDeviceContext(*op);
-  if (useDeviceSharedMem) {
-    for (auto [var, reductionDecl] :
-         llvm::zip_equal(privateReductionVariables, reductionDecls))
-      ompBuilder->createOMPFreeShared(
-          builder, var, moduleTranslation.convertType(reductionDecl.getType()));
-  }
-
-  return result;
+  return cleanupReductionVars(op, builder, moduleTranslation, reductionDecls,
+                              privateReductionVariables);
 }
 
 static ArrayRef<bool> getIsByRef(std::optional<ArrayRef<bool>> attr) {
@@ -2046,6 +2071,19 @@ cleanupPrivateVars(T op, llvm::IRBuilderBase &builder,
   return success();
 }
 
+/// Whether cleanupPrivateVars emits any code for the private variables of
+/// \p op.
+static bool privateVarsNeedCleanup(Operation &op,
+                                   const PrivateVarsInfo &privateVarsInfo) {
+  if (privateVarsInfo.privatizers.empty())
+    return false;
+  return omp::opInSharedDeviceContext(op) ||
+         llvm::any_of(privateVarsInfo.privatizers,
+                      [](omp::PrivateClauseOp privatizer) {
+                        return !privatizer.getDeallocRegion().empty();
+                      });
+}
+
 /// Returns true if the construct contains omp.cancel or omp.cancellation_point
 static bool constructIsCancellable(Operation *op) {
   // omp.cancel and omp.cancellation_point must be "closely nested" so they will
@@ -2076,6 +2114,42 @@ static llvm::Value *emitTaskReductionInitCall(
 static void
 emitTaskReductionModifierFini(bool isWorksharing, llvm::IRBuilderBase &builder,
                               LLVM::ModuleTranslation &moduleTranslation);
+
+/// In a parallel region with a cancel construct, the implicit barriers of a
+/// worksharing construct and of its reductions are cancellation points of the
+/// region: when the region is cancelled, a thread leaves from them for the
+/// finalization of the region, past the code after the barrier that finishes
+/// the construct's reductions and frees its private copies. Push a finalization
+/// entry for the region on top of the region's own, so that from the barriers
+/// created while it is on top such a thread first runs \p cleanupCB, which
+/// emits that code at the builder's insertion point, then goes on to the
+/// region's finalization. Returns whether it pushed an entry, which the caller
+/// pops with popFinalizationCB; outside a cancellable parallel region the
+/// barriers are not cancellation points and there is nothing to do.
+static bool
+pushParallelCancelCleanupCB(llvm::IRBuilderBase &builder,
+                            llvm::OpenMPIRBuilder &ompBuilder,
+                            std::function<LogicalResult()> cleanupCB) {
+  if (!ompBuilder.isLastFinalizationInfoCancellable(llvm::omp::OMPD_parallel))
+    return false;
+  size_t regionIndex = ompBuilder.FinalizationStack.size() - 1;
+  auto finiCB = [&builder, &ompBuilder, regionIndex, cleanupCB](
+                    llvm::OpenMPIRBuilder::InsertPointTy ip) -> llvm::Error {
+    llvm::IRBuilderBase::InsertPointGuard guard(builder);
+    builder.restoreIP(ip);
+    llvm::Expected<llvm::BasicBlock *> regionFini =
+        ompBuilder.FinalizationStack[regionIndex].getFiniBB(builder);
+    if (!regionFini)
+      return regionFini.takeError();
+    builder.SetInsertPoint(builder.CreateBr(*regionFini));
+    if (failed(cleanupCB()))
+      return llvm::make_error<PreviouslyReportedError>();
+    return llvm::Error::success();
+  };
+  ompBuilder.pushFinalizationCB(
+      {finiCB, llvm::omp::OMPD_parallel, /*IsCancellable=*/true});
+  return true;
+}
 
 static LogicalResult
 convertOmpSections(Operation &opInst, llvm::IRBuilderBase &builder,
@@ -2182,13 +2256,32 @@ convertOmpSections(Operation &opInst, llvm::IRBuilderBase &builder,
   // called for variables which have destructors/finalizers.
   auto finiCB = [&](InsertPointTy codeGenIP) { return llvm::Error::success(); };
 
+  // A thread that leaves a cancelled parallel region from the barrier of the
+  // sections must still close the task-reduction scope, and from that barrier
+  // or the barrier of the reductions, free the private reduction copies.
+  llvm::OpenMPIRBuilder *ompBuilder = moduleTranslation.getOpenMPBuilder();
+  bool needsCancelCleanup =
+      reductionVarsNeedCleanup(opInst, reductionDecls) || isTaskReductionMod;
+  auto cancelCleanupCB = [&](bool closeTaskReduction) {
+    return [&, closeTaskReduction]() -> LogicalResult {
+      if (closeTaskReduction)
+        emitTaskReductionModifierFini(/*isWorksharing=*/true, builder,
+                                      moduleTranslation);
+      return cleanupReductionVars(sectionsOp, builder, moduleTranslation,
+                                  reductionDecls, privateReductionVariables);
+    };
+  };
+  bool cancelCleanup =
+      needsCancelCleanup &&
+      pushParallelCancelCleanupCB(builder, *ompBuilder,
+                                  cancelCleanupCB(isTaskReductionMod));
+
   allocaIP = findAllocInsertPoints(builder, moduleTranslation);
   bool isCancellable = constructIsCancellable(sectionsOp);
   llvm::OpenMPIRBuilder::LocationDescription ompLoc(builder);
   llvm::OpenMPIRBuilder::InsertPointOrErrorTy afterIP =
-      moduleTranslation.getOpenMPBuilder()->createSections(
-          ompLoc, allocaIP, sectionCBs, privCB, finiCB, isCancellable,
-          sectionsOp.getNowait());
+      ompBuilder->createSections(ompLoc, allocaIP, sectionCBs, privCB, finiCB,
+                                 isCancellable, sectionsOp.getNowait());
 
   if (failed(handleError(afterIP, opInst)))
     return failure();
@@ -2196,14 +2289,24 @@ convertOmpSections(Operation &opInst, llvm::IRBuilderBase &builder,
   builder.restoreIP(*afterIP);
 
   // Close the task-reduction scope before combining the worksharing copies.
-  if (isTaskReductionMod)
+  if (isTaskReductionMod) {
     emitTaskReductionModifierFini(/*isWorksharing=*/true, builder,
                                   moduleTranslation);
+    if (cancelCleanup) {
+      ompBuilder->popFinalizationCB();
+      pushParallelCancelCleanupCB(
+          builder, *ompBuilder, cancelCleanupCB(/*closeTaskReduction=*/false));
+    }
+  }
 
   // Process the reductions if required.
-  return createReductionsAndCleanup(
-      sectionsOp, builder, moduleTranslation, allocaIP, reductionDecls,
-      privateReductionVariables, isByRef, sectionsOp.getNowait());
+  if (failed(createReductionsAndCleanup(
+          sectionsOp, builder, moduleTranslation, allocaIP, reductionDecls,
+          privateReductionVariables, isByRef, sectionsOp.getNowait())))
+    return failure();
+  if (cancelCleanup)
+    ompBuilder->popFinalizationCB();
+  return success();
 }
 
 /// Converts an OpenMP scope construct into LLVM IR.
@@ -2276,6 +2379,17 @@ convertOmpScope(omp::ScopeOp &scopeOp, llvm::IRBuilderBase &builder,
     return llvm::Error::success();
   };
 
+  // The private copies are freed at the end of the scope's region, before its
+  // barrier; a thread that leaves a cancelled parallel region from that
+  // barrier or the barrier of the reductions must still free the private
+  // reduction copies.
+  bool cancelCleanup =
+      reductionVarsNeedCleanup(*scopeOp, reductionDecls) &&
+      pushParallelCancelCleanupCB(builder, *ompBuilder, [&]() {
+        return cleanupReductionVars(scopeOp, builder, moduleTranslation,
+                                    reductionDecls, privateReductionVariables);
+      });
+
   llvm::OpenMPIRBuilder::LocationDescription ompLoc(builder);
   llvm::OpenMPIRBuilder::InsertPointOrErrorTy afterIP =
       ompBuilder->createScope(ompLoc, bodyCB, finiCB, scopeOp.getNowait());
@@ -2286,10 +2400,14 @@ convertOmpScope(omp::ScopeOp &scopeOp, llvm::IRBuilderBase &builder,
   builder.restoreIP(*afterIP);
 
   // Process the reductions if required.
-  return createReductionsAndCleanup(
-      scopeOp, builder, moduleTranslation, allocaIP, reductionDecls,
-      privateReductionVariables, isByRef, scopeOp.getNowait(),
-      /*isTeamsReduction=*/false);
+  if (failed(createReductionsAndCleanup(
+          scopeOp, builder, moduleTranslation, allocaIP, reductionDecls,
+          privateReductionVariables, isByRef, scopeOp.getNowait(),
+          /*isTeamsReduction=*/false)))
+    return failure();
+  if (cancelCleanup)
+    ompBuilder->popFinalizationCB();
+  return success();
 }
 
 /// Converts an OpenMP single construct into LLVM IR using OpenMPIRBuilder.
@@ -2526,14 +2644,22 @@ static void pushCancelFinalizationCB(
 /// that construct. OMPIRBuilder structures the CFG such that the cleanup block
 /// is immediately before the continuation block. Now this finalization has
 /// been created we can fix the branch.
+static void redirectCancelTerminators(
+    const ArrayRef<llvm::UncondBrInst *> cancelTerminators,
+    const llvm::OpenMPIRBuilder::InsertPointTy &afterIP) {
+  llvm::BasicBlock *constructFini = afterIP.getBlock()->getSinglePredecessor();
+  for (llvm::UncondBrInst *cancelBranch : cancelTerminators)
+    cancelBranch->setSuccessor(constructFini);
+}
+
+/// Pop the finalization callback of pushCancelFinalizationCB and fix the
+/// branches of the cancelled construct with redirectCancelTerminators.
 static void
 popCancelFinalizationCB(const ArrayRef<llvm::UncondBrInst *> cancelTerminators,
                         llvm::OpenMPIRBuilder &ompBuilder,
                         const llvm::OpenMPIRBuilder::InsertPointTy &afterIP) {
   ompBuilder.popFinalizationCB();
-  llvm::BasicBlock *constructFini = afterIP.getBlock()->getSinglePredecessor();
-  for (llvm::UncondBrInst *cancelBranch : cancelTerminators)
-    cancelBranch->setSuccessor(constructFini);
+  redirectCancelTerminators(cancelTerminators, afterIP);
 }
 
 namespace {
@@ -4535,6 +4661,37 @@ convertOmpWsloop(Operation &opInst, llvm::IRBuilderBase &builder,
     linearClauseProcessor.rewriteInPlace(builder, loopInfo->getBody(),
                                          loopInfo->getLatch(), index);
 
+  // The loop ends before its implicit barrier, which in a cancellable parallel
+  // region is a cancellation point of that region: pop the loop's finalization
+  // callback, needed by the cancellation constructs of its body, before the
+  // barrier is added.
+  ompBuilder->popFinalizationCB();
+
+  // A thread that leaves a cancelled parallel region from that barrier, or
+  // from the barriers of the linear variables, must still close the
+  // task-reduction scope, and from those barriers or the barrier of the
+  // reductions, free the private reduction copies and the private copies.
+  bool needsCancelCleanup = reductionVarsNeedCleanup(opInst, reductionDecls) ||
+                            privateVarsNeedCleanup(opInst, privateVarsInfo) ||
+                            isTaskReductionMod;
+  auto cancelCleanupCB = [&](bool closeTaskReduction) {
+    return [&, closeTaskReduction]() -> LogicalResult {
+      if (closeTaskReduction)
+        emitTaskReductionModifierFini(/*isWorksharing=*/true, builder,
+                                      moduleTranslation);
+      if (failed(cleanupReductionVars(wsloopOp, builder, moduleTranslation,
+                                      reductionDecls,
+                                      privateReductionVariables)))
+        return failure();
+      return cleanupPrivateVars(wsloopOp, builder, moduleTranslation,
+                                wsloopOp.getLoc(), privateVarsInfo);
+    };
+  };
+  bool cancelCleanup =
+      needsCancelCleanup &&
+      pushParallelCancelCleanupCB(builder, *ompBuilder,
+                                  cancelCleanupCB(isTaskReductionMod));
+
   llvm::OpenMPIRBuilder::InsertPointOrErrorTy wsloopIP =
       ompBuilder->applyWorkshareLoop(
           ompLoc.DL, loopInfo, allocaIP, loopNeedsBarrier,
@@ -4561,12 +4718,18 @@ convertOmpWsloop(Operation &opInst, llvm::IRBuilderBase &builder,
   }
 
   // Set the correct branch target for task cancellation
-  popCancelFinalizationCB(cancelTerminators, *ompBuilder, wsloopIP.get());
+  redirectCancelTerminators(cancelTerminators, wsloopIP.get());
 
   // Close the task-reduction scope before the worksharing reduction combine.
-  if (isTaskReductionMod)
+  if (isTaskReductionMod) {
     emitTaskReductionModifierFini(/*isWorksharing=*/true, builder,
                                   moduleTranslation);
+    if (cancelCleanup) {
+      ompBuilder->popFinalizationCB();
+      pushParallelCancelCleanupCB(
+          builder, *ompBuilder, cancelCleanupCB(/*closeTaskReduction=*/false));
+    }
+  }
 
   // Process the reductions if required.
   if (failed(createReductionsAndCleanup(
@@ -4574,6 +4737,8 @@ convertOmpWsloop(Operation &opInst, llvm::IRBuilderBase &builder,
           privateReductionVariables, isByRef, wsloopOp.getNowait(),
           /*isTeamsReduction=*/false)))
     return failure();
+  if (cancelCleanup)
+    ompBuilder->popFinalizationCB();
 
   return cleanupPrivateVars(wsloopOp, builder, moduleTranslation,
                             wsloopOp.getLoc(), privateVarsInfo);

@@ -3038,6 +3038,14 @@ OpenMPIRBuilder::InsertPointOrErrorTy OpenMPIRBuilder::createSections(
   if (!LoopInfo)
     return LoopInfo.takeError();
 
+  // The sections end before their implicit barrier, which in a cancellable
+  // parallel region is a cancellation point of that region: pop their
+  // finalization entry, needed by the cancellation constructs of the sections,
+  // before the loop adds the barrier.
+  auto FiniInfo = FinalizationStack.pop_back_val();
+  assert(FiniInfo.DK == OMPD_sections &&
+         "Unexpected finalization stack state!");
+
   InsertPointOrErrorTy WsloopIP =
       applyStaticWorkshareLoop(Loc.DL, *LoopInfo, AllocaIP,
                                WorksharingLoopType::ForStaticLoop, !IsNowait);
@@ -3049,9 +3057,6 @@ OpenMPIRBuilder::InsertPointOrErrorTy OpenMPIRBuilder::createSections(
   assert(LoopFini && "Bad structure of static workshare loop finalization");
 
   // Apply the finalization callback in LoopAfterBB
-  auto FiniInfo = FinalizationStack.pop_back_val();
-  assert(FiniInfo.DK == OMPD_sections &&
-         "Unexpected finalization stack state!");
   if (Error Err = FiniInfo.mergeFiniBB(Builder, LoopFini))
     return Err;
 
@@ -5782,6 +5787,39 @@ static FunctionCallee getKmpcForStaticInitForType(Type *Ty, Module &M,
   llvm_unreachable("unknown OpenMP loop iterator bitwidth");
 }
 
+/// Add the implicit barrier of a worksharing loop at the builder's insertion
+/// point, just before the unconditional branch that ends the block that exits
+/// the loop. In a cancellable parallel region the barrier is a cancellation
+/// point: a thread of a cancelled region leaves for the region's finalization.
+/// The check of the barrier splits the block, leaving the branch alone in the
+/// second part; branch from the check to the branch's target instead, so that
+/// the barrier's block remains the single predecessor of the block after the
+/// loop, which callers take as the loop's finalization block (createSections,
+/// and MLIR's translation of omp.wsloop for a cancelled loop).
+static Error createWorkshareLoopBarrier(OpenMPIRBuilder &OMPBuilder,
+                                        DebugLoc DL) {
+  IRBuilderBase &Builder = OMPBuilder.Builder;
+  BasicBlock *BarrierBB = Builder.GetInsertBlock();
+  OpenMPIRBuilder::InsertPointOrErrorTy BarrierIP = OMPBuilder.createBarrier(
+      OpenMPIRBuilder::LocationDescription(Builder.saveIP(), DL),
+      omp::Directive::OMPD_for, /*ForceSimpleCall=*/false,
+      /*CheckCancelFlag=*/true);
+  if (!BarrierIP)
+    return BarrierIP.takeError();
+
+  BasicBlock *ContBB = BarrierIP->getBlock();
+  auto *ContBr = dyn_cast_or_null<UncondBrInst>(ContBB->getTerminatorOrNull());
+  if (ContBB == BarrierBB || !ContBr || &ContBB->front() != ContBr)
+    return Error::success();
+  BasicBlock *Target = ContBr->getSuccessor();
+  BarrierBB->getTerminator()->replaceSuccessorWith(ContBB, Target);
+  Target->replacePhiUsesWith(ContBB, BarrierBB);
+  ContBB->eraseFromParent();
+  // Continue where the threads of a region that was not cancelled go.
+  Builder.SetInsertPoint(Target, Target->getFirstInsertionPt());
+  return Error::success();
+}
+
 OpenMPIRBuilder::InsertPointOrErrorTy OpenMPIRBuilder::applyStaticWorkshareLoop(
     DebugLoc DL, CanonicalLoopInfo *CLI, InsertPointTy AllocaIP,
     WorksharingLoopType LoopType, bool NeedsBarrier, bool HasDistSchedule,
@@ -5899,17 +5937,16 @@ OpenMPIRBuilder::InsertPointOrErrorTy OpenMPIRBuilder::applyStaticWorkshareLoop(
                          CLI->getExit()->getTerminator()->getIterator());
   createRuntimeFunctionCall(StaticFini, {SrcLoc, ThreadNum});
 
-  // Add the barrier if requested.
-  if (NeedsBarrier) {
-    InsertPointOrErrorTy BarrierIP =
-        createBarrier(LocationDescription(Builder.saveIP(), DL),
-                      omp::Directive::OMPD_for, /* ForceSimpleCall */ false,
-                      /* CheckCancelFlag */ false);
-    if (!BarrierIP)
-      return BarrierIP.takeError();
-  }
-
+  // The cancellation check of the barrier ends the exit block with a
+  // conditional branch, after which the CanonicalLoopInfo no longer finds the
+  // after block.
   InsertPointTy AfterIP = CLI->getAfterIP();
+
+  // Add the barrier if requested.
+  if (NeedsBarrier)
+    if (Error Err = createWorkshareLoopBarrier(*this, DL))
+      return Err;
+
   CLI->invalidate();
 
   return AfterIP;
@@ -6133,13 +6170,9 @@ OpenMPIRBuilder::applyStaticChunkedWorkshareLoop(
   createRuntimeFunctionCall(StaticFini, {SrcLoc, ThreadNum});
 
   // Add the barrier if requested.
-  if (NeedsBarrier) {
-    InsertPointOrErrorTy AfterIP =
-        createBarrier(LocationDescription(Builder.saveIP(), DL), OMPD_for,
-                      /*ForceSimpleCall=*/false, /*CheckCancelFlag=*/false);
-    if (!AfterIP)
-      return AfterIP.takeError();
-  }
+  if (NeedsBarrier)
+    if (Error Err = createWorkshareLoopBarrier(*this, DL))
+      return Err;
 
 #ifndef NDEBUG
   // Even though we currently do not support applying additional methods to it,
@@ -6633,12 +6666,8 @@ OpenMPIRBuilder::applyDynamicWorkshareLoop(DebugLoc DL, CanonicalLoopInfo *CLI,
   // Add the barrier if requested.
   if (NeedsBarrier) {
     Builder.SetInsertPoint(&Exit->back());
-    InsertPointOrErrorTy BarrierIP =
-        createBarrier(LocationDescription(Builder.saveIP(), DL),
-                      omp::Directive::OMPD_for, /* ForceSimpleCall */ false,
-                      /* CheckCancelFlag */ false);
-    if (!BarrierIP)
-      return BarrierIP.takeError();
+    if (Error Err = createWorkshareLoopBarrier(*this, DL))
+      return Err;
   }
 
   CLI->invalidate();
@@ -7716,10 +7745,12 @@ OpenMPIRBuilder::InsertPointOrErrorTy OpenMPIRBuilder::createSingle(
                         CPFuncs[I], DidIt);
     // NOTE __kmpc_copyprivate already inserts a barrier
   } else if (!IsNowait) {
+    // In a cancellable parallel region the barrier is a cancellation point:
+    // leave the region if it was cancelled.
     InsertPointOrErrorTy AfterIP =
         createBarrier(LocationDescription(Builder.saveIP(), Loc.DL),
                       omp::Directive::OMPD_unknown, /* ForceSimpleCall */ false,
-                      /* CheckCancelFlag */ false);
+                      /* CheckCancelFlag */ true);
     if (!AfterIP)
       return AfterIP.takeError();
   }
@@ -7744,10 +7775,12 @@ OpenMPIRBuilder::createScope(const LocationDescription &Loc,
 
   Builder.restoreIP(*AfterIP);
   if (!IsNowait) {
+    // In a cancellable parallel region the barrier is a cancellation point:
+    // leave the region if it was cancelled.
     AfterIP = createBarrier(LocationDescription(Builder.saveIP(), Loc.DL),
                             omp::Directive::OMPD_unknown,
                             /*ForceSimpleCall=*/false,
-                            /*CheckCancelFlag=*/false);
+                            /*CheckCancelFlag=*/true);
     if (!AfterIP)
       return AfterIP.takeError();
   }

@@ -28,6 +28,7 @@
 #include "gtest/gtest.h"
 #include <cstdlib>
 #include <optional>
+#include <tuple>
 
 using namespace llvm;
 using namespace omp;
@@ -184,6 +185,28 @@ static CallInst *findSingleCall(Function *F, omp::RuntimeFunction FnID,
   return Calls.front();
 }
 
+/// Check that \p F has a single __kmpc_cancel_barrier, whose result sends a
+/// thread of a cancelled region through a .cncl and a .fini block to
+/// \p CancelBB, and the others to \p ContBB, which it returns.
+static void checkCancelBarrier(Function *F, OpenMPIRBuilder &OMPBuilder,
+                               BasicBlock *CancelBB, BasicBlock *&ContBB) {
+  ContBB = nullptr;
+  CallInst *Barrier = findSingleCall(
+      F, omp::RuntimeFunction::OMPRTL___kmpc_cancel_barrier, OMPBuilder);
+  ASSERT_NE(Barrier, nullptr);
+  ASSERT_TRUE(Barrier->hasOneUse());
+  auto *Cmp = dyn_cast<ICmpInst>(Barrier->user_back());
+  ASSERT_NE(Cmp, nullptr);
+  auto *BarrierBr = dyn_cast<CondBrInst>(Barrier->getParent()->getTerminator());
+  ASSERT_NE(BarrierBr, nullptr);
+  EXPECT_EQ(BarrierBr->getCondition(), Cmp);
+  BasicBlock *CnclBB = BarrierBr->getSuccessor(1);
+  BasicBlock *FiniBB = CnclBB->getUniqueSuccessor();
+  ASSERT_NE(FiniBB, nullptr);
+  EXPECT_EQ(FiniBB->getUniqueSuccessor(), CancelBB);
+  ContBB = BarrierBr->getSuccessor(0);
+}
+
 static omp::ScheduleKind getSchedKind(omp::OMPScheduleType SchedType) {
   switch (SchedType & ~omp::OMPScheduleType::ModifierMask) {
   case omp::OMPScheduleType::BaseDynamicChunked:
@@ -286,6 +309,12 @@ class OpenMPIRBuilderTestWithParams
 class OpenMPIRBuilderTestWithIVBits
     : public OpenMPIRBuilderTest,
       public ::testing::WithParamInterface<int> {};
+
+/// A schedule kind and a chunk size (0: none).
+class OpenMPIRBuilderTestWithLoopSchedule
+    : public OpenMPIRBuilderTest,
+      public ::testing::WithParamInterface<
+          std::tuple<omp::ScheduleKind, unsigned>> {};
 
 // Returns the value stored in the given allocation. Returns null if the given
 // value is not a result of an InstTy instruction, if no value is stored or if
@@ -2786,6 +2815,58 @@ INSTANTIATE_TEST_SUITE_P(
                           omp::OMPScheduleType::ModifierMonotonic,
                       omp::OMPScheduleType::UnorderedRuntime |
                           omp::OMPScheduleType::ModifierMonotonic));
+
+// In a parallel region with a cancel construct, the implicit barrier of a
+// worksharing loop is a cancellation point: a thread that waits in it when
+// another thread cancels the region leaves the region instead of running the
+// code after the loop.
+TEST_P(OpenMPIRBuilderTestWithLoopSchedule, CancellableParallelLoopBarrier) {
+  using InsertPointTy = OpenMPIRBuilder::InsertPointTy;
+  OpenMPIRBuilder OMPBuilder(*M);
+  OMPBuilder.Config.IsTargetDevice = false;
+  CanonicalLoopInfo *CLI = buildSingleLoopFunction(DL, OMPBuilder, 32);
+  ASSERT_NE(CLI, nullptr);
+
+  BasicBlock *CBB = BasicBlock::Create(Ctx, "", F);
+  new UnreachableInst(Ctx, CBB);
+  auto FiniCB = [&](InsertPointTy IP) {
+    ASSERT_NE(IP.getBlock(), nullptr);
+    ASSERT_EQ(IP.getBlock()->end(), IP.getPoint());
+    UncondBrInst::Create(CBB, IP.getBlock());
+  };
+  OMPBuilder.pushFinalizationCB({FINICB_WRAPPER(FiniCB), OMPD_parallel, true});
+
+  auto [SchedKind, ChunkSize] = GetParam();
+  Value *Chunk =
+      ChunkSize ? ConstantInt::get(Type::getInt32Ty(Ctx), ChunkSize) : nullptr;
+  InsertPointTy AllocaIP{&F->getEntryBlock(),
+                         F->getEntryBlock().getFirstInsertionPt()};
+  ASSERT_EXPECTED_INIT(InsertPointTy, AfterIP,
+                       OMPBuilder.applyWorkshareLoop(DL, CLI, AllocaIP,
+                                                     /*NeedsBarrier=*/true,
+                                                     SchedKind, Chunk));
+  OMPBuilder.popFinalizationCB();
+  OMPBuilder.finalize();
+  EXPECT_FALSE(verifyModule(*M, &errs()));
+
+  // The threads of a region that was not cancelled go on to the code after the
+  // loop, where the returned insertion point is. The barrier's block remains
+  // the single predecessor of that block, which callers take as the loop's
+  // finalization block.
+  BasicBlock *ContBB;
+  checkCancelBarrier(F, OMPBuilder, CBB, ContBB);
+  EXPECT_EQ(ContBB, AfterIP.getBlock());
+  CallInst *Barrier = findSingleCall(
+      F, omp::RuntimeFunction::OMPRTL___kmpc_cancel_barrier, OMPBuilder);
+  ASSERT_NE(Barrier, nullptr);
+  EXPECT_EQ(AfterIP.getBlock()->getSinglePredecessor(), Barrier->getParent());
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    CancellableParallel, OpenMPIRBuilderTestWithLoopSchedule,
+    ::testing::Values(std::make_tuple(OMP_SCHEDULE_Static, 0u),
+                      std::make_tuple(OMP_SCHEDULE_Static, 3u),
+                      std::make_tuple(OMP_SCHEDULE_Dynamic, 1u)));
 
 TEST_F(OpenMPIRBuilderTest, DynamicWorkShareLoopOrdered) {
   using InsertPointTy = OpenMPIRBuilder::InsertPointTy;
@@ -5947,6 +6028,115 @@ TEST_F(OpenMPIRBuilderTest, CreateSectionsNoWait) {
   }
 }
 
+// In a parallel region with a cancel construct, the implicit barrier of
+// sections is a cancellation point of the region: a thread that waits in it
+// when another thread cancels the region leaves the region instead of running
+// the code after the sections. The barrier follows the sections' finalization,
+// where a cancel sections construct leads.
+static void checkSectionsCancellableParallel(Module &M, Function *F,
+                                             BasicBlock *BB, DebugLoc DL,
+                                             bool CancelSections) {
+  using InsertPointTy = OpenMPIRBuilder::InsertPointTy;
+  using BodyGenCallbackTy = OpenMPIRBuilder::StorableBodyGenCallbackTy;
+  LLVMContext &Ctx = M.getContext();
+  OpenMPIRBuilder OMPBuilder(M);
+  OMPBuilder.initialize();
+  F->setName("func");
+  IRBuilder<> Builder(BB);
+  BasicBlock *EnterBB = BasicBlock::Create(Ctx, "sections.enter", F);
+  Builder.CreateBr(EnterBB);
+  Builder.SetInsertPoint(EnterBB);
+  OpenMPIRBuilder::LocationDescription Loc({Builder.saveIP(), DL});
+
+  BasicBlock *CBB = BasicBlock::Create(Ctx, "", F);
+  new UnreachableInst(Ctx, CBB);
+  auto ParallelFiniCB = [&](InsertPointTy IP) {
+    ASSERT_NE(IP.getBlock(), nullptr);
+    ASSERT_EQ(IP.getBlock()->end(), IP.getPoint());
+    UncondBrInst::Create(CBB, IP.getBlock());
+  };
+  OMPBuilder.pushFinalizationCB(
+      {FINICB_WRAPPER(ParallelFiniCB), OMPD_parallel, true});
+
+  // The sections' finalization calls sections_fini.
+  Function *FiniFn = Function::Create(
+      FunctionType::get(Type::getVoidTy(Ctx), /*isVarArg=*/false),
+      GlobalValue::ExternalLinkage, "sections_fini", M);
+  CallInst *FiniCall = nullptr;
+  auto FiniCB = [&](InsertPointTy IP) {
+    IRBuilder<>::InsertPointGuard Guard(Builder);
+    Builder.restoreIP(IP);
+    FiniCall = Builder.CreateCall(FiniFn);
+  };
+
+  auto CancelCB = [&](InsertPointTy AllocaIP, InsertPointTy CodeGenIP,
+                      ArrayRef<BasicBlock *> DeallocBlocks) -> Error {
+    return OMPBuilder.createCancel({CodeGenIP, DL}, nullptr, OMPD_sections)
+        .takeError();
+  };
+  auto EmptyCB = [](InsertPointTy AllocaIP, InsertPointTy CodeGenIP,
+                    ArrayRef<BasicBlock *> DeallocBlocks) {
+    return Error::success();
+  };
+  SmallVector<BodyGenCallbackTy, 2> SectionCBs;
+  if (CancelSections)
+    SectionCBs.push_back(CancelCB);
+  SectionCBs.push_back(EmptyCB);
+  SectionCBs.push_back(EmptyCB);
+
+  auto PrivCB = [](InsertPointTy AllocaIP, InsertPointTy CodeGenIP,
+                   llvm::Value &, llvm::Value &Val,
+                   llvm::Value *&ReplVal) { return CodeGenIP; };
+  InsertPointTy AllocaIP(&F->getEntryBlock(),
+                         F->getEntryBlock().getFirstInsertionPt());
+  ASSERT_EXPECTED_INIT(
+      InsertPointTy, AfterIP,
+      OMPBuilder.createSections(Loc, AllocaIP, SectionCBs, PrivCB,
+                                FINICB_WRAPPER(FiniCB),
+                                /*IsCancellable=*/CancelSections,
+                                /*IsNowait=*/false));
+  OMPBuilder.popFinalizationCB();
+  Builder.restoreIP(AfterIP);
+  Builder.CreateRetVoid();
+  OMPBuilder.finalize();
+  EXPECT_FALSE(verifyModule(M, &errs()));
+
+  // The threads of a region that was not cancelled go on to the code after the
+  // sections, where the returned insertion point is. The barrier's block, the
+  // single predecessor of that block, finalizes the sections before the
+  // barrier.
+  BasicBlock *ContBB;
+  checkCancelBarrier(F, OMPBuilder, CBB, ContBB);
+  EXPECT_EQ(ContBB, AfterIP.getBlock());
+  CallInst *Barrier = findSingleCall(
+      F, omp::RuntimeFunction::OMPRTL___kmpc_cancel_barrier, OMPBuilder);
+  ASSERT_NE(Barrier, nullptr);
+  BasicBlock *LoopFini = Barrier->getParent();
+  EXPECT_EQ(AfterIP.getBlock()->getSinglePredecessor(), LoopFini);
+  ASSERT_NE(FiniCall, nullptr);
+  EXPECT_EQ(FiniCall->getParent(), LoopFini);
+  EXPECT_TRUE(FiniCall->comesBefore(Barrier));
+
+  if (!CancelSections)
+    return;
+  // A thread that cancels the sections goes through .cncl to their
+  // finalization and the barrier.
+  CallInst *Cancel =
+      findSingleCall(F, omp::RuntimeFunction::OMPRTL___kmpc_cancel, OMPBuilder);
+  ASSERT_NE(Cancel, nullptr);
+  auto *CancelBr = dyn_cast<CondBrInst>(Cancel->getParent()->getTerminator());
+  ASSERT_NE(CancelBr, nullptr);
+  EXPECT_EQ(CancelBr->getSuccessor(1)->getUniqueSuccessor(), LoopFini);
+}
+
+TEST_F(OpenMPIRBuilderTest, CreateSectionsCancellableParallel) {
+  checkSectionsCancellableParallel(*M, F, BB, DL, /*CancelSections=*/false);
+}
+
+TEST_F(OpenMPIRBuilderTest, CreateSectionsCancelCancellableParallel) {
+  checkSectionsCancellableParallel(*M, F, BB, DL, /*CancelSections=*/true);
+}
+
 TEST_F(OpenMPIRBuilderTest, CreateOffloadMaptypes) {
   OpenMPIRBuilder OMPBuilder(*M);
   OMPBuilder.initialize();
@@ -8423,6 +8613,67 @@ TEST_F(OpenMPIRBuilderTest, ScopeDirectiveNowait) {
         EXPECT_NE(CI->getCalledFunction()->getName(), "__kmpc_barrier");
     }
   }
+}
+
+// In a parallel region with a cancel construct, the implicit barriers of single
+// and scope are cancellation points: a thread that waits in one when another
+// thread cancels the region leaves the region instead of running the code after
+// the construct.
+static void checkCancellableParallelBarrier(Module &M, Function *F,
+                                            BasicBlock *BB, DebugLoc DL,
+                                            bool IsScope) {
+  using InsertPointTy = OpenMPIRBuilder::InsertPointTy;
+  LLVMContext &Ctx = M.getContext();
+  OpenMPIRBuilder OMPBuilder(M);
+  OMPBuilder.initialize();
+  F->setName("func");
+  IRBuilder<> Builder(BB);
+  OpenMPIRBuilder::LocationDescription Loc({Builder.saveIP(), DL});
+
+  BasicBlock *CBB = BasicBlock::Create(Ctx, "", F);
+  new UnreachableInst(Ctx, CBB);
+  auto ParallelFiniCB = [&](InsertPointTy IP) {
+    ASSERT_NE(IP.getBlock(), nullptr);
+    ASSERT_EQ(IP.getBlock()->end(), IP.getPoint());
+    UncondBrInst::Create(CBB, IP.getBlock());
+  };
+  OMPBuilder.pushFinalizationCB(
+      {FINICB_WRAPPER(ParallelFiniCB), OMPD_parallel, true});
+
+  auto BodyGenCB = [&](InsertPointTy AllocaIP, InsertPointTy CodeGenIP,
+                       ArrayRef<BasicBlock *> DeallocBlocks) {
+    Builder.restoreIP(CodeGenIP);
+    createPrintfCall(Builder, "body\\n", {});
+  };
+  auto FiniCB = [&](InsertPointTy IP) {};
+
+  ASSERT_EXPECTED_INIT(
+      InsertPointTy, AfterIP,
+      IsScope ? OMPBuilder.createScope(Loc, BODYGENCB_WRAPPER(BodyGenCB),
+                                       FINICB_WRAPPER(FiniCB),
+                                       /*IsNowait=*/false)
+              : OMPBuilder.createSingle(Loc, BODYGENCB_WRAPPER(BodyGenCB),
+                                        FINICB_WRAPPER(FiniCB),
+                                        /*IsNowait=*/false));
+  OMPBuilder.popFinalizationCB();
+  Builder.restoreIP(AfterIP);
+  Builder.CreateRetVoid();
+  OMPBuilder.finalize();
+  EXPECT_FALSE(verifyModule(M, &errs()));
+
+  // The threads of a region that was not cancelled go on to the code after the
+  // construct, where the returned insertion point is.
+  BasicBlock *ContBB;
+  checkCancelBarrier(F, OMPBuilder, CBB, ContBB);
+  EXPECT_EQ(ContBB, AfterIP.getBlock());
+}
+
+TEST_F(OpenMPIRBuilderTest, SingleDirectiveCancellableParallel) {
+  checkCancellableParallelBarrier(*M, F, BB, DL, /*IsScope=*/false);
+}
+
+TEST_F(OpenMPIRBuilderTest, ScopeDirectiveCancellableParallel) {
+  checkCancellableParallelBarrier(*M, F, BB, DL, /*IsScope=*/true);
 }
 
 // This test ensures loop fusion does not leave orphaned non-entry blocks.
