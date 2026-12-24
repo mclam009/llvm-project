@@ -6199,10 +6199,12 @@ public:
       std::string Name = FD->getNameInfo().getAsString();
       IsOpenMPAPI = Name.find("omp_") == 0;
     }
-    TeamsLoopCanBeParallelFor =
-        IsOpenMPAPI || SemaRef.getLangOpts().OpenMPNoNestedParallelism;
-    if (!TeamsLoopCanBeParallelFor)
+    // Only clear the flag: a later OpenMP API call must not undo what an
+    // earlier call or a nested 'loop bind(parallel)' decided.
+    if (!IsOpenMPAPI && !SemaRef.getLangOpts().OpenMPNoNestedParallelism) {
+      TeamsLoopCanBeParallelFor = false;
       return;
+    }
 
     for (const Stmt *Child : C->children())
       if (Child)
