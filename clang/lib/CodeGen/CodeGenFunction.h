@@ -2049,7 +2049,25 @@ public:
       CodeGenFunction::JumpDest OldReturnBlock;
       RawAddress OldNormalCleanupDest = RawAddress::invalid();
       llvm::BasicBlock *OldUnreachableBlock;
+      llvm::BasicBlock *OldEHResumeBlock;
+      llvm::Value *OldExceptionSlot;
+      llvm::AllocaInst *OldEHSelectorSlot;
+      llvm::BasicBlock *OldTerminateLandingPad;
+      llvm::BasicBlock *OldTerminateHandler;
+      llvm::MapVector<llvm::Value *, llvm::BasicBlock *> OldTerminateFunclets;
+      llvm::SmallVector<llvm::BasicBlock *, 2> OldTrapBBs;
       CodeGenFunction &CGF;
+
+      /// Move a block that the region created on demand into the function,
+      /// where the outlining finds it, or delete it if nothing uses it.
+      void emitIfUsed(llvm::BasicBlock *BB) {
+        if (!BB)
+          return;
+        if (BB->use_empty())
+          delete BB;
+        else
+          CGF.CurFn->insert(CGF.CurFn->end(), BB);
+      }
 
     public:
       OutlinedRegionBodyRAII(CodeGenFunction &cgf, InsertPointTy &AllocaIP,
@@ -2072,19 +2090,40 @@ public:
         CGF.NormalCleanupDest = RawAddress::invalid();
         OldUnreachableBlock = CGF.UnreachableBlock;
         CGF.UnreachableBlock = nullptr;
+
+        // The same holds for the state of its exception handling (the slots
+        // that its landing pads fill, and the blocks that they and its
+        // cleanups go to) and for its trap blocks.
+        OldEHResumeBlock = std::exchange(CGF.EHResumeBlock, nullptr);
+        OldExceptionSlot = std::exchange(CGF.ExceptionSlot, nullptr);
+        OldEHSelectorSlot = std::exchange(CGF.EHSelectorSlot, nullptr);
+        OldTerminateLandingPad =
+            std::exchange(CGF.TerminateLandingPad, nullptr);
+        OldTerminateHandler = std::exchange(CGF.TerminateHandler, nullptr);
+        OldTerminateFunclets = std::move(CGF.TerminateFunclets);
+        CGF.TerminateFunclets.clear();
+        OldTrapBBs = std::move(CGF.TrapBBs);
+        CGF.TrapBBs.clear();
       }
 
       ~OutlinedRegionBodyRAII() {
         CGF.AllocaInsertPt = OldAllocaIP;
         CGF.ReturnBlock = OldReturnBlock;
         CGF.NormalCleanupDest = OldNormalCleanupDest;
-        if (llvm::BasicBlock *BB = CGF.UnreachableBlock) {
-          if (BB->use_empty())
-            delete BB;
-          else
-            CGF.CurFn->insert(CGF.CurFn->end(), BB);
-        }
+        emitIfUsed(CGF.UnreachableBlock);
         CGF.UnreachableBlock = OldUnreachableBlock;
+        emitIfUsed(CGF.EHResumeBlock);
+        CGF.EHResumeBlock = OldEHResumeBlock;
+        CGF.ExceptionSlot = OldExceptionSlot;
+        CGF.EHSelectorSlot = OldEHSelectorSlot;
+        emitIfUsed(CGF.TerminateLandingPad);
+        CGF.TerminateLandingPad = OldTerminateLandingPad;
+        emitIfUsed(CGF.TerminateHandler);
+        CGF.TerminateHandler = OldTerminateHandler;
+        for (const auto &FuncletAndParent : CGF.TerminateFunclets)
+          emitIfUsed(FuncletAndParent.second);
+        CGF.TerminateFunclets = std::move(OldTerminateFunclets);
+        CGF.TrapBBs = std::move(OldTrapBBs);
       }
     };
 

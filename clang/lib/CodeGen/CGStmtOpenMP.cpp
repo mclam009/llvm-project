@@ -2153,8 +2153,16 @@ void CodeGenFunction::OMPBuilderCBHelpers::EmitOMPOutlinedRegionBody(
   {
     OMPBuilderCBHelpers::OutlinedRegionBodyRAII IRB(CGF, AllocaIP, *FiniBB);
     OMPBuilderCBHelpers::CancelExitRAII CancelExits(CGF);
-    CodeGenFunction::RunCleanupsScope BodyScope(CGF);
-    CGF.EmitStmt(RegionBodyStmt);
+    // An exception must not leave the structured block of the region, and
+    // the outlined region cannot unwind to the landing pads of the enclosing
+    // function: an exception that leaves the body terminates the program, as
+    // in CGOpenMPRegionInfo::EmitBody.
+    CGF.EHStack.pushTerminate();
+    {
+      CodeGenFunction::RunCleanupsScope BodyScope(CGF);
+      CGF.EmitStmt(RegionBodyStmt);
+    }
+    CGF.EHStack.popTerminate();
   }
 
   if (Builder.saveIP().isSet())

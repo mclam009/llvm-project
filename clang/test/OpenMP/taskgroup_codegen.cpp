@@ -217,7 +217,7 @@ void parallel_taskgroup() {
 //
 //
 // CHECK2-LABEL: define {{[^@]+}}@_Z18parallel_taskgroupv
-// CHECK2-SAME: () #[[ATTR0]] {
+// CHECK2-SAME: () #[[ATTR4:[0-9]+]] personality ptr @__gxx_personality_v0 {
 // CHECK2-NEXT:  entry:
 // CHECK2-NEXT:    br label [[OMP_PARALLEL:%.*]]
 // CHECK2:       omp_parallel:
@@ -228,7 +228,7 @@ void parallel_taskgroup() {
 //
 //
 // CHECK2-LABEL: define {{[^@]+}}@_Z18parallel_taskgroupv..omp_par
-// CHECK2-SAME: (ptr noalias [[TID_ADDR:%.*]], ptr noalias [[ZERO_ADDR:%.*]]) #[[ATTR5:[0-9]+]] {
+// CHECK2-SAME: (ptr noalias [[TID_ADDR:%.*]], ptr noalias [[ZERO_ADDR:%.*]]) #[[ATTR5:[0-9]+]] personality ptr @__gxx_personality_v0 {
 // CHECK2-NEXT:  omp.par.entry:
 // CHECK2-NEXT:    [[TID_ADDR_LOCAL:%.*]] = alloca i32, align 4
 // CHECK2-NEXT:    [[TMP0:%.*]] = load i32, ptr [[TID_ADDR]], align 4
@@ -238,7 +238,15 @@ void parallel_taskgroup() {
 // CHECK2:       omp.par.region:
 // CHECK2-NEXT:    [[OMP_GLOBAL_THREAD_NUM:%.*]] = call i32 @__kmpc_global_thread_num(ptr @[[GLOB1]])
 // CHECK2-NEXT:    call void @__kmpc_taskgroup(ptr @[[GLOB1]], i32 [[OMP_GLOBAL_THREAD_NUM]])
-// CHECK2-NEXT:    call void @_Z3foov()
+// CHECK2-NEXT:    invoke void @_Z3foov()
+// CHECK2-NEXT:            to label [[INVOKE_CONT:%.*]] unwind label [[TERMINATE_LPAD:%.*]]
+// CHECK2:       terminate.lpad:
+// CHECK2-NEXT:    [[TMP1:%.*]] = landingpad { ptr, i32 }
+// CHECK2-NEXT:            catch ptr null
+// CHECK2-NEXT:    [[TMP2:%.*]] = extractvalue { ptr, i32 } [[TMP1]], 0
+// CHECK2-NEXT:    call void @__clang_call_terminate(ptr [[TMP2]]) #[[ATTR8:[0-9]+]]
+// CHECK2-NEXT:    unreachable
+// CHECK2:       invoke.cont:
 // CHECK2-NEXT:    br label [[TASKGROUP_EXIT:%.*]]
 // CHECK2:       taskgroup.exit:
 // CHECK2-NEXT:    call void @__kmpc_end_taskgroup(ptr @[[GLOB1]], i32 [[OMP_GLOBAL_THREAD_NUM]])
