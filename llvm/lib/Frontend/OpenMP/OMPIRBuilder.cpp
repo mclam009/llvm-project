@@ -3101,30 +3101,37 @@ OpenMPIRBuilder::createSection(const LocationDescription &Loc,
   if (!updateToLocation(Loc))
     return Loc.IP;
 
-  auto FiniCBWrapper = [&](InsertPointTy IP) {
-    if (IP.getBlock()->end() != IP.getPoint())
-      return FiniCB(IP);
-    // This must be done otherwise any nested constructs using FinalizeOMPRegion
-    // will fail because that function requires the Finalization Basic Block to
-    // have a terminator, which is already removed by EmitOMPRegionBody.
-    // IP is currently at cancelation block.
-    // We need to backtrack to the condition block to fetch
-    // the exit block and create a branch from cancelation
-    // to exit block.
+  // A cancellation of the sections construct in the section leaves the
+  // construct, not just the section: the finalization of the section, which
+  // its normal exit shares, leads to the next section. While the body is
+  // generated, give its cancellation constructs a finalization entry of their
+  // own, which finalizes the section and goes on to the finalization of the
+  // construct (createSections' entry, below the section's).
+  assert(!FinalizationStack.empty() &&
+         FinalizationStack.back().DK == OMPD_sections &&
+         "a section must be in a sections construct");
+  size_t SectionsIndex = FinalizationStack.size() - 1;
+  auto CancelFiniCB = [&, SectionsIndex](InsertPointTy IP) -> Error {
     IRBuilder<>::InsertPointGuard IPG(Builder);
     Builder.restoreIP(IP);
-    auto *CaseBB = Loc.IP.getBlock();
-    auto *CondBB = CaseBB->getSinglePredecessor()->getSinglePredecessor();
-    auto *ExitBB = CondBB->getTerminator()->getSuccessor(1);
-    Instruction *I = Builder.CreateBr(ExitBB);
-    IP = InsertPointTy(I->getParent(), I->getIterator());
-    return FiniCB(IP);
+    Expected<BasicBlock *> SectionsFiniBB =
+        FinalizationStack[SectionsIndex].getFiniBB(Builder);
+    if (!SectionsFiniBB)
+      return SectionsFiniBB.takeError();
+    Instruction *I = Builder.CreateBr(*SectionsFiniBB);
+    return FiniCB(InsertPointTy(I->getParent(), I->getIterator()));
+  };
+  auto BodyGenCBWrapper = [&](InsertPointTy AllocaIP, InsertPointTy CodeGenIP,
+                              ArrayRef<BasicBlock *> DeallocBlocks) -> Error {
+    FinalizationStack.push_back(
+        {CancelFiniCB, OMPD_sections, /*IsCancellable=*/true});
+    Error Err = BodyGenCB(AllocaIP, CodeGenIP, DeallocBlocks);
+    FinalizationStack.pop_back();
+    return Err;
   };
 
   Directive OMPD = Directive::OMPD_sections;
-  // Since we are using Finalization Callback here, HasFinalize
-  // and IsCancellable have to be true
-  return EmitOMPInlinedRegion(OMPD, nullptr, nullptr, BodyGenCB, FiniCBWrapper,
+  return EmitOMPInlinedRegion(OMPD, nullptr, nullptr, BodyGenCBWrapper, FiniCB,
                               /*Conditional*/ false, /*hasFinalize*/ true,
                               /*IsCancellable*/ true);
 }

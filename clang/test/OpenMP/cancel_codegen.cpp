@@ -892,7 +892,9 @@ for (int i = 0; i < argc; ++i) {
 // CHECK3:       omp_section_loop.body.case25.cncl:
 // CHECK3-NEXT:    br label [[OMP_SECTION_LOOP_EXIT20]]
 // CHECK3:       omp_section_loop.body.case28.cncl:
-// CHECK3-NEXT:    br label [[OMP_REGION_FINALIZE]]
+// CHECK3-NEXT:    br label [[DOTFINI31:%.*]]
+// CHECK3:       .fini31:
+// CHECK3-NEXT:    br label [[OMP_SECTION_LOOP_EXIT20]]
 // CHECK3:       .cancel.continue:
 // CHECK3-NEXT:    br label [[OMP_IF_END:%.*]]
 // CHECK3:       omp_if.else:
@@ -1174,7 +1176,9 @@ for (int i = 0; i < argc; ++i) {
 // CHECK3:       omp_region.finalize:
 // CHECK3-NEXT:    br label [[DOTOMP_SECTIONS_EXIT]]
 // CHECK3:       .omp.sections.case2.cncl:
-// CHECK3-NEXT:    br label [[OMP_REGION_FINALIZE]]
+// CHECK3-NEXT:    br label [[DOTFINI4:%.*]]
+// CHECK3:       .fini4:
+// CHECK3-NEXT:    br label [[DOTFINI]]
 // CHECK3:       .omp.sections.exit:
 // CHECK3-NEXT:    br label [[OMP_INNER_FOR_INC:%.*]]
 // CHECK3:       omp.inner.for.inc:
