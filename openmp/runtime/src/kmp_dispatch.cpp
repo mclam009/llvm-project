@@ -194,7 +194,8 @@ void __kmp_dispatch_init_algorithm(ident_t *loc, int gtid,
   typedef typename traits_t<T>::floating_t DBL;
 
   int active;
-  T tc;
+  // A signed loop can have 2^(w-1) or more iterations
+  UT tc;
   kmp_info_t *th;
   kmp_team_t *team;
   int monotonicity;
@@ -380,7 +381,7 @@ void __kmp_dispatch_init_algorithm(ident_t *loc, int gtid,
   // compute trip count
   if (st == 1) { // most common case
     if (ub >= lb) {
-      tc = ub - lb + 1;
+      tc = (UT)ub - (UT)lb + 1;
     } else { // ub < lb
       tc = 0; // zero-trip
     }
@@ -388,7 +389,7 @@ void __kmp_dispatch_init_algorithm(ident_t *loc, int gtid,
     if (lb >= ub) {
       // AC: cast to unsigned is needed for loops like (i=2B; i>-2B; i-=1B),
       // where the division needs to be unsigned regardless of the result type
-      tc = (UT)(lb - ub) / (-st) + 1;
+      tc = ((UT)lb - (UT)ub) / (-st) + 1;
     } else { // lb < ub
       tc = 0; // zero-trip
     }
@@ -396,7 +397,7 @@ void __kmp_dispatch_init_algorithm(ident_t *loc, int gtid,
     if (ub >= lb) {
       // AC: cast to unsigned is needed for loops like (i=-2B; i<2B; i+=1B),
       // where the division needs to be unsigned regardless of the result type
-      tc = (UT)(ub - lb) / st + 1;
+      tc = ((UT)ub - (UT)lb) / st + 1;
     } else { // ub < lb
       tc = 0; // zero-trip
     }
@@ -581,7 +582,7 @@ void __kmp_dispatch_init_algorithm(ident_t *loc, int gtid,
   } // case
 #endif
   case kmp_sch_static_balanced: {
-    T init, limit;
+    UT init, limit;
 
     KD_TRACE(
         100,
@@ -589,9 +590,9 @@ void __kmp_dispatch_init_algorithm(ident_t *loc, int gtid,
          gtid));
 
     if (nproc > 1) {
-      T id = tid;
+      UT id = tid;
 
-      if (tc < nproc) {
+      if (tc < (UT)nproc) {
         if (id < tc) {
           init = id;
           limit = id;
@@ -602,11 +603,11 @@ void __kmp_dispatch_init_algorithm(ident_t *loc, int gtid,
           break;
         }
       } else {
-        T small_chunk = tc / nproc;
-        T extras = tc % nproc;
+        UT small_chunk = tc / (UT)nproc;
+        UT extras = tc % (UT)nproc;
         init = id * small_chunk + (id < extras ? id : extras);
         limit = init + small_chunk - (id < extras ? 0 : 1);
-        pr->u.p.parm1 = (id == nproc - 1);
+        pr->u.p.parm1 = (id == (UT)nproc - 1);
       }
     } else {
       if (tc > 0) {
@@ -672,7 +673,10 @@ void __kmp_dispatch_init_algorithm(ident_t *loc, int gtid,
          gtid));
 
     if (nproc > 1) {
-      if ((2L * chunk + 1) * nproc >= tc) {
+      // The guided chunks are computed from signed counts of the iterations
+      // left, so a trip count beyond the signed range goes to dynamic too.
+      if ((typename traits_t<T>::signed_t)tc < 0 ||
+          (2L * chunk + 1) * nproc >= tc) {
         /* chunk size too large, switch to dynamic */
         schedule = kmp_sch_dynamic_chunked;
         goto dynamic_init;
@@ -702,7 +706,9 @@ void __kmp_dispatch_init_algorithm(ident_t *loc, int gtid,
                    gtid));
 
     if (nproc > 1) {
-      if ((2L * chunk + 1) * nproc >= tc) {
+      // As for the iterative guided schedule
+      if ((typename traits_t<T>::signed_t)tc < 0 ||
+          (2L * chunk + 1) * nproc >= tc) {
         /* chunk size too large, switch to dynamic */
         schedule = kmp_sch_dynamic_chunked;
         goto dynamic_init;
