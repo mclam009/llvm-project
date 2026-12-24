@@ -1,0 +1,33 @@
+# The archiver modules fall back to the libtool on the search path when xcrun
+# names a libtool that does not exist.
+# UNSUPPORTED: system-windows
+# RUN: split-file %s %t
+# RUN: chmod +x "%t/bin/xcrun" "%t/bin/libtool"
+# RUN: cmake -DLLVM_SRC="%llvm_src_root" -DBIN="%t/bin" -P "%t/fallback.cmake"
+
+#--- bin/xcrun
+#!/bin/sh
+echo /nonexistent/libtool
+
+#--- bin/libtool
+#!/bin/sh
+exit 0
+
+#--- fallback.cmake
+cmake_minimum_required(VERSION 3.20)
+set(CMAKE_XCRUN "${BIN}/xcrun")
+# Searched before PATH, so the fake libtool wins over any installed one.
+set(CMAKE_PROGRAM_PATH "${BIN}")
+
+function(check_module module)
+  unset(CMAKE_LIBTOOL CACHE)
+  include("${module}")
+  if(NOT CMAKE_LIBTOOL STREQUAL "${BIN}/libtool")
+    message(FATAL_ERROR "${module}: CMAKE_LIBTOOL is '${CMAKE_LIBTOOL}'")
+  endif()
+endfunction()
+
+check_module("${LLVM_SRC}/cmake/modules/UseLibtool.cmake")
+if(EXISTS "${LLVM_SRC}/../compiler-rt/cmake/Modules/UseLibtool.cmake")
+  check_module("${LLVM_SRC}/../compiler-rt/cmake/Modules/UseLibtool.cmake")
+endif()

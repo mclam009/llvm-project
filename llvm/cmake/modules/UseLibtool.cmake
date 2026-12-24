@@ -9,7 +9,9 @@ if(NOT CMAKE_LIBTOOL)
       OUTPUT_STRIP_TRAILING_WHITESPACE)
   endif()
 
-  if(NOT CMAKE_LIBTOOL OR NOT EXISTS CMAKE_LIBTOOL)
+  if(NOT CMAKE_LIBTOOL OR NOT EXISTS "${CMAKE_LIBTOOL}")
+    # find_program does not search while the normal variable is set.
+    unset(CMAKE_LIBTOOL)
     find_program(CMAKE_LIBTOOL NAMES libtool)
   endif()
 endif()
