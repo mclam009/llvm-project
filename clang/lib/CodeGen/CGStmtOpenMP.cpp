@@ -5926,15 +5926,21 @@ void CodeGenFunction::EmitOMPTaskgroupDirective(
     InsertPointTy AllocaIP(AllocaInsertPt->getParent(),
                            AllocaInsertPt->getIterator());
 
+    // CodeGenIP is before the branch that ends the taskgroup's body: emit the
+    // body in a block of its own, which control flow and cleanups need.
     auto BodyGenCB = [&, this](InsertPointTy AllocIP, InsertPointTy CodeGenIP,
                                ArrayRef<llvm::BasicBlock *> DeallocBlocks) {
-      Builder.restoreIP(CodeGenIP);
-      EmitStmt(S.getInnermostCapturedStmt()->getCapturedStmt());
+      OMPBuilderCBHelpers::EmitOMPInlinedRegionBody(
+          *this, S.getInnermostCapturedStmt()->getCapturedStmt(), AllocIP,
+          CodeGenIP, "taskgroup");
       return llvm::Error::success();
     };
+    // The body refers to the variables it captures as captured variables,
+    // which need a CapturedStmtInfo; give an orphaned taskgroup one for the
+    // time of its body only.
     CodeGenFunction::CGCapturedStmtInfo CapStmtInfo;
-    if (!CapturedStmtInfo)
-      CapturedStmtInfo = &CapStmtInfo;
+    CGCapturedStmtRAII CapInfoRAII(*this, CapturedStmtInfo ? CapturedStmtInfo
+                                                           : &CapStmtInfo);
     llvm::OpenMPIRBuilder::InsertPointTy AfterIP =
         cantFail(OMPBuilder.createTaskgroup(Builder, AllocaIP,
                                             /*DeallocBlocks=*/{}, BodyGenCB));
