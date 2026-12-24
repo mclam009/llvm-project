@@ -13913,6 +13913,11 @@ TreeTransform<Derived>::TransformOMPIteratorExpr(OMPIteratorExpr *E) {
   bool NeedToRebuild = getDerived().AlwaysRebuild();
   for (unsigned I = 0; I < NumIterators; ++I) {
     auto *D = cast<VarDecl>(E->getIteratorDecl(I));
+    // The iterators of a template are declared anew in each instantiation,
+    // also when nothing in the expression depends on the template: the list
+    // items of the clause refer to them, and find the new ones through
+    // transformedLocalDecl below.
+    NeedToRebuild = NeedToRebuild || D->getDeclContext()->isDependentContext();
     Data[I].DeclIdent = D->getIdentifier();
     Data[I].DeclIdentLoc = D->getLocation();
     if (D->getLocation() == D->getBeginLoc()) {
