@@ -135,6 +135,35 @@ def version : Flag<["--", "-"], "version">, Flags<[HelpHidden]>;
 def whole_archive : Flag<["--", "-"], "whole-archive">, Flags<[HelpHidden]>;
 def no_whole_archive : Flag<["--", "-"], "no-whole-archive">, Flags<[HelpHidden]>;
 
+// The ELF linkers' switches of the -l search, with the other spellings that lld
+// has for them: after -Bstatic, -l takes only lib<name>.a, after -Bdynamic also
+// lib<name>.so again. They are not aliases, which would pass the host linker
+// -Bstatic for -static.
+def search_static_Group : OptionGroup<"<search static>">,
+  Flags<[HelpHidden]>;
+def search_dynamic_Group : OptionGroup<"<search dynamic>">,
+  Flags<[HelpHidden]>;
+def Bstatic : Flag<["--", "-"], "Bstatic">, Group<search_static_Group>;
+def static : Flag<["--", "-"], "static">, Group<search_static_Group>;
+def dn : Flag<["--", "-"], "dn">, Group<search_static_Group>;
+def non_shared : Flag<["--", "-"], "non_shared">, Group<search_static_Group>;
+def Bdynamic : Flag<["--", "-"], "Bdynamic">, Group<search_dynamic_Group>;
+def dy : Flag<["--", "-"], "dy">, Group<search_dynamic_Group>;
+def call_shared : Flag<["--", "-"], "call_shared">,
+  Group<search_dynamic_Group>;
+// They save and restore the switches above and --whole-archive.
+def push_state : Flag<["--", "-"], "push-state">, Flags<[HelpHidden]>;
+def pop_state : Flag<["--", "-"], "pop-state">, Flags<[HelpHidden]>;
+
+// ld64's output kinds (with -static above): the last one decides whether -l
+// takes only lib<name>.a (-static, -preload, -kext, -dylinker) or also a
+// dylib (-dylib, -bundle).
+def preload : Flag<["-"], "preload">, Flags<[HelpHidden]>;
+def kext : Flag<["-"], "kext">, Flags<[HelpHidden]>;
+def dylinker : Flag<["-"], "dylinker">, Flags<[HelpHidden]>;
+def dylib : Flag<["-"], "dylib">, Flags<[HelpHidden]>;
+def bundle : Flag<["-"], "bundle">, Flags<[HelpHidden]>;
+
 def relocatable : Flag<["--", "-"], "relocatable">, 
     HelpText<"Link device code to create a relocatable offloading application">;
 def r : Flag<["-"], "r">, Alias<relocatable>;

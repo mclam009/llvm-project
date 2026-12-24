@@ -1249,10 +1249,13 @@ findFromSearchPaths(StringRef Name, StringRef Root,
 /// its order: an ELF linker takes lib<Name>.so, then lib<Name>.a; the Mach-O
 /// linkers (ld64, lld's Mach-O port) take lib<Name>.tbd, .dylib, .so, then .a.
 /// A suffix of the other format would find a library that the host linker does
-/// not take, and so hide the one that it does.
+/// not take, and so hide the one that it does. With \p StaticOnly (an ELF
+/// linker after -Bstatic, ld64 making a static executable) the linker takes
+/// only lib<Name>.a.
 std::optional<std::string>
 searchLibraryBaseName(StringRef Name, StringRef Root,
-                      ArrayRef<StringRef> SearchPaths, bool IsMachOHost) {
+                      ArrayRef<StringRef> SearchPaths, bool IsMachOHost,
+                      bool StaticOnly) {
   static constexpr StringLiteral ELFSuffixes[] = {".so", ".a"};
   // macOS port: the suffixes of the Darwin linkers
   static constexpr StringLiteral MachOSuffixes[] = {".tbd", ".dylib", ".so",
@@ -1260,6 +1263,8 @@ searchLibraryBaseName(StringRef Name, StringRef Root,
   ArrayRef<StringLiteral> Suffixes =
       IsMachOHost ? ArrayRef<StringLiteral>(MachOSuffixes)
                   : ArrayRef<StringLiteral>(ELFSuffixes);
+  if (StaticOnly)
+    Suffixes = Suffixes.take_back();
   for (StringRef Dir : SearchPaths)
     for (StringRef Suffix : Suffixes)
       if (std::optional<std::string> File =
@@ -1272,12 +1277,13 @@ searchLibraryBaseName(StringRef Name, StringRef Root,
 /// `-lfoo` or `-l:libfoo.a`.
 std::optional<std::string> searchLibrary(StringRef Input, StringRef Root,
                                          ArrayRef<StringRef> SearchPaths,
-                                         bool IsMachOHost) {
+                                         bool IsMachOHost, bool StaticOnly) {
   if (Input.starts_with(":"))
     return findFromSearchPaths(Input.drop_front(), Root, SearchPaths);
   if (Input.ends_with(".lib"))
     return findFromSearchPaths(Input, Root, SearchPaths);
-  return searchLibraryBaseName(Input, Root, SearchPaths, IsMachOHost);
+  return searchLibraryBaseName(Input, Root, SearchPaths, IsMachOHost,
+                               StaticOnly);
 }
 
 /// In verbose mode we need to replay the extracted files so the user can
@@ -1363,20 +1369,52 @@ getDeviceInput(const ArgList &Args) {
 
   // Try to extract device code from the linker input files.
   bool WholeArchive = Args.hasArg(OPT_wholearchive_flag);
+  // Whether -l takes only archives. An ELF linker takes only archives between
+  // -Bstatic (or -static, -dn, -non_shared) and -Bdynamic (-dy, -call_shared),
+  // and --push-state and --pop-state save and restore that and
+  // --whole-archive. ld64 takes only archives for every -l when the last of its
+  // output kinds is -static, -preload, -kext or -dylinker, wherever that is
+  // (lld's Mach-O port keeps its search).
+  bool StaticOnly = false;
+  if (IsMachOHost)
+    if (const opt::Arg *Kind =
+            Args.getLastArg(OPT_static, OPT_preload, OPT_kext, OPT_dylinker,
+                            OPT_dylib, OPT_bundle))
+      StaticOnly = !Kind->getOption().matches(OPT_dylib) &&
+                   !Kind->getOption().matches(OPT_bundle);
+  SmallVector<std::pair<bool, bool>> SavedStates;
   SmallVector<OffloadFile> ObjectFilesToExtract;
   SmallVector<OffloadFile> ArchiveFilesToExtract;
   DenseMap<StringRef, StringRef> SourceForImage;
-  for (const opt::Arg *Arg : Args.filtered(
-           OPT_INPUT, OPT_library, OPT_whole_archive, OPT_no_whole_archive)) {
+  for (const opt::Arg *Arg :
+       Args.filtered(OPT_INPUT, OPT_library, OPT_whole_archive,
+                     OPT_no_whole_archive, OPT_search_static_Group,
+                     OPT_search_dynamic_Group, OPT_push_state, OPT_pop_state)) {
     if (Arg->getOption().matches(OPT_whole_archive) ||
         Arg->getOption().matches(OPT_no_whole_archive)) {
       WholeArchive = Arg->getOption().matches(OPT_whole_archive);
       continue;
     }
+    if (Arg->getOption().matches(OPT_push_state)) {
+      SavedStates.emplace_back(StaticOnly, WholeArchive);
+      continue;
+    }
+    if (Arg->getOption().matches(OPT_pop_state)) {
+      if (!SavedStates.empty())
+        std::tie(StaticOnly, WholeArchive) = SavedStates.pop_back_val();
+      continue;
+    }
+    if (Arg->getOption().matches(OPT_search_static_Group) ||
+        Arg->getOption().matches(OPT_search_dynamic_Group)) {
+      if (!IsMachOHost)
+        StaticOnly = Arg->getOption().matches(OPT_search_static_Group);
+      continue;
+    }
 
     std::optional<std::string> Filename =
         Arg->getOption().matches(OPT_library)
-            ? searchLibrary(Arg->getValue(), Root, LibraryPaths, IsMachOHost)
+            ? searchLibrary(Arg->getValue(), Root, LibraryPaths, IsMachOHost,
+                            StaticOnly)
             : std::string(Arg->getValue());
 
     // macOS port: Darwin links against the SDK's stubs (-lSystem, -lc++), which

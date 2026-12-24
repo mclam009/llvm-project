@@ -80,3 +80,92 @@
 // RUN:   -L%t.macho-libs --whole-archive -lbaz --no-whole-archive -o a.out 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=MACHO-ARCHIVE
 // MACHO-ARCHIVE: clang{{.*}} --target=nvptx64-nvidia-cuda -march=sm_89
+
+// After -Bstatic (or -static, -dn, -non_shared) an ELF linker takes only lib<name>.a, and after -Bdynamic (-dy,
+// -call_shared) lib<name>.so again; --push-state and --pop-state save and restore that and --whole-archive. libqux.a,
+// with the device code, is next to a shared libqux.so.
+// RUN: rm -rf %t.elf-static && mkdir %t.elf-static
+// RUN: yaml2obj %S/Inputs/elf-shared.yaml -o %t.elf-static/libqux.so
+// RUN: llvm-ar rcs %t.elf-static/libqux.a %t.elf-lib.o
+// The host linker gets each switch as it was spelled.
+// RUN: clang-linker-wrapper --dry-run --host-triple=aarch64-unknown-linux-gnu --linker-path=/usr/bin/ld %t.elf.o \
+// RUN:   -L%t.elf-static --whole-archive -lqux --no-whole-archive -o a.out 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=ELF-SO
+// RUN: clang-linker-wrapper --dry-run --host-triple=aarch64-unknown-linux-gnu --linker-path=/usr/bin/ld %t.elf.o \
+// RUN:   -L%t.elf-static -Bstatic --whole-archive -lqux --no-whole-archive -o a.out 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=ELF-STATIC -DFLAGS=-Bstatic
+// RUN: clang-linker-wrapper --dry-run --host-triple=aarch64-unknown-linux-gnu --linker-path=/usr/bin/ld %t.elf.o \
+// RUN:   -L%t.elf-static -static --whole-archive -lqux --no-whole-archive -o a.out 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=ELF-STATIC -DFLAGS=-static
+// RUN: clang-linker-wrapper --dry-run --host-triple=aarch64-unknown-linux-gnu --linker-path=/usr/bin/ld %t.elf.o \
+// RUN:   -L%t.elf-static -dn --whole-archive -lqux --no-whole-archive -o a.out 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=ELF-STATIC -DFLAGS=-dn
+// RUN: clang-linker-wrapper --dry-run --host-triple=aarch64-unknown-linux-gnu --linker-path=/usr/bin/ld %t.elf.o \
+// RUN:   -L%t.elf-static --non_shared --whole-archive -lqux --no-whole-archive -o a.out 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=ELF-STATIC -DFLAGS=--non_shared
+// RUN: clang-linker-wrapper --dry-run --host-triple=aarch64-unknown-linux-gnu --linker-path=/usr/bin/ld %t.elf.o \
+// RUN:   -L%t.elf-static -Bstatic -Bdynamic --whole-archive -lqux --no-whole-archive -o a.out 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=ELF-SHARED '-DFLAGS=-Bstatic -Bdynamic'
+// RUN: clang-linker-wrapper --dry-run --host-triple=aarch64-unknown-linux-gnu --linker-path=/usr/bin/ld %t.elf.o \
+// RUN:   -L%t.elf-static -static -dy --whole-archive -lqux --no-whole-archive -o a.out 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=ELF-SHARED '-DFLAGS=-static -dy'
+// RUN: clang-linker-wrapper --dry-run --host-triple=aarch64-unknown-linux-gnu --linker-path=/usr/bin/ld %t.elf.o \
+// RUN:   -L%t.elf-static -Bstatic -call_shared --whole-archive -lqux --no-whole-archive -o a.out 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=ELF-SHARED '-DFLAGS=-Bstatic -call_shared'
+// RUN: clang-linker-wrapper --dry-run --host-triple=aarch64-unknown-linux-gnu --linker-path=/usr/bin/ld %t.elf.o \
+// RUN:   -L%t.elf-static --push-state -Bstatic --pop-state --whole-archive -lqux --no-whole-archive -o a.out 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=ELF-SHARED '-DFLAGS=--push-state -Bstatic --pop-state'
+// RUN: clang-linker-wrapper --dry-run --host-triple=aarch64-unknown-linux-gnu --linker-path=/usr/bin/ld %t.elf.o \
+// RUN:   -L%t.elf-static -Bstatic -push-state -Bdynamic -pop-state --whole-archive -lqux --no-whole-archive -o a.out \
+// RUN:   2>&1 | FileCheck %s --check-prefix=ELF-STATIC '-DFLAGS=-Bstatic -push-state -Bdynamic -pop-state'
+// RUN: clang-linker-wrapper --dry-run --host-triple=aarch64-unknown-linux-gnu --linker-path=/usr/bin/ld %t.elf.o \
+// RUN:   -L%t.elf-static --push-state --whole-archive --pop-state -Bstatic -lqux -o a.out 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=ELF-POP-WHOLE
+// ELF-SO-NOT: sm_89
+// ELF-SO: "/usr/bin/ld" {{.*}}-l qux {{.*}}-o a.out
+// ELF-STATIC: clang{{.*}} --target=nvptx64-nvidia-cuda -march=sm_89
+// ELF-STATIC: "/usr/bin/ld" {{.*}} [[FLAGS]] --whole-archive -l qux --no-whole-archive -o a.out
+// ELF-SHARED-NOT: sm_89
+// ELF-SHARED: "/usr/bin/ld" {{.*}} [[FLAGS]] --whole-archive -l qux --no-whole-archive -o a.out
+// ELF-POP-WHOLE-NOT: sm_89
+// ELF-POP-WHOLE: "/usr/bin/ld" {{.*}} --push-state --whole-archive --pop-state -Bstatic -l qux -o a.out
+
+// ld64 takes only lib<name>.a for every -l when the last of its output kinds is -static, -preload, -kext or
+// -dylinker, wherever that is on the line, and not when it is -dylib or -bundle; -dynamic does not undo -static. The
+// archives libfoo.a and libbar.a are linked then, which libfoo.dylib and libbar.tbd hide otherwise.
+// RUN: clang-linker-wrapper --dry-run --host-triple=arm64-apple-macosx --linker-path=/usr/bin/ld %t.o \
+// RUN:   -L%t.macho-libs -static --whole-archive -lfoo --no-whole-archive -o a.out 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=MACHO-STATIC -DFLAGS=-static -DLIB=foo
+// RUN: clang-linker-wrapper --dry-run --host-triple=arm64-apple-macosx --linker-path=/usr/bin/ld %t.o \
+// RUN:   -L%t.macho-libs -static --whole-archive -lbar --no-whole-archive -o a.out 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=MACHO-STATIC -DFLAGS=-static -DLIB=bar
+// RUN: clang-linker-wrapper --dry-run --host-triple=arm64-apple-macosx --linker-path=/usr/bin/ld %t.o \
+// RUN:   -L%t.macho-libs -preload --whole-archive -lfoo --no-whole-archive -o a.out 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=MACHO-STATIC -DFLAGS=-preload -DLIB=foo
+// RUN: clang-linker-wrapper --dry-run --host-triple=arm64-apple-macosx --linker-path=/usr/bin/ld %t.o \
+// RUN:   -L%t.macho-libs -kext --whole-archive -lfoo --no-whole-archive -o a.out 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=MACHO-STATIC -DFLAGS=-kext -DLIB=foo
+// RUN: clang-linker-wrapper --dry-run --host-triple=arm64-apple-macosx --linker-path=/usr/bin/ld %t.o \
+// RUN:   -L%t.macho-libs -dylinker --whole-archive -lfoo --no-whole-archive -o a.out 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=MACHO-STATIC -DFLAGS=-dylinker -DLIB=foo
+// RUN: clang-linker-wrapper --dry-run --host-triple=arm64-apple-macosx --linker-path=/usr/bin/ld %t.o \
+// RUN:   -L%t.macho-libs -dylib -static --whole-archive -lfoo --no-whole-archive -o a.out 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=MACHO-STATIC '-DFLAGS=-dylib -static' -DLIB=foo
+// RUN: clang-linker-wrapper --dry-run --host-triple=arm64-apple-macosx --linker-path=/usr/bin/ld %t.o \
+// RUN:   -L%t.macho-libs -static -dynamic --whole-archive -lfoo --no-whole-archive -o a.out 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=MACHO-STATIC '-DFLAGS=-static -dynamic' -DLIB=foo
+// RUN: clang-linker-wrapper --dry-run --host-triple=arm64-apple-macosx --linker-path=/usr/bin/ld %t.o \
+// RUN:   -L%t.macho-libs --whole-archive -lfoo --no-whole-archive -static -o a.out 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=MACHO-STATIC-AFTER
+// RUN: clang-linker-wrapper --dry-run --host-triple=arm64-apple-macosx --linker-path=/usr/bin/ld %t.o \
+// RUN:   -L%t.macho-libs -static -dylib --whole-archive -lfoo --no-whole-archive -o a.out 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=MACHO-DYNAMIC '-DFLAGS=-static -dylib'
+// RUN: clang-linker-wrapper --dry-run --host-triple=arm64-apple-macosx --linker-path=/usr/bin/ld %t.o \
+// RUN:   -L%t.macho-libs -static -bundle --whole-archive -lfoo --no-whole-archive -o a.out 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=MACHO-DYNAMIC '-DFLAGS=-static -bundle'
+// MACHO-STATIC: clang{{.*}} --target=nvptx64-nvidia-cuda -march=sm_89
+// MACHO-STATIC: "/usr/bin/ld" {{.*}} [[FLAGS]] --whole-archive -l [[LIB]] --no-whole-archive -o a.out
+// MACHO-STATIC-AFTER: clang{{.*}} --target=nvptx64-nvidia-cuda -march=sm_89
+// MACHO-STATIC-AFTER: "/usr/bin/ld" {{.*}} --whole-archive -l foo --no-whole-archive -static -o a.out
+// MACHO-DYNAMIC-NOT: sm_89
+// MACHO-DYNAMIC: "/usr/bin/ld" {{.*}} [[FLAGS]] --whole-archive -l foo --no-whole-archive -o a.out
