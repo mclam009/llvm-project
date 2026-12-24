@@ -1,15 +1,13 @@
 // clang-format off
 // RUN: %libomp-cxx-compile-and-run | FileCheck %s
-
-// disabled until fixed, see: https://github.com/llvm/llvm-project/pull/145625#issuecomment-3007625680
-// remove "needs-fix", after fixing the issue in the runtime
-// REQUIRES: ompt, needs-fix
+// REQUIRES: ompt
 // clang-format on
 #include "callback.h"
 #include "omp_testsuite.h"
 
 // tests that the destructor doesn't segv even though
-// ompt_finalize_tool() destroys the lock
+// ompt_finalize_tool() ends the runtime: the lock is kept for when the runtime
+// starts again
 struct myLock {
   omp_lock_t lock;
   myLock() { omp_init_lock(&lock); }

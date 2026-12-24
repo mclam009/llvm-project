@@ -816,7 +816,9 @@ static void __kmp_move_compiler_cache(void ***compiler_cache, void *image,
 }
 
 static void __kmp_clear_compiler_cache(void ***compiler_cache, void *image,
-                                       void **cache) {
+                                       void **cache, bool clear_images) {
+  if (image && !clear_images)
+    return;
   if (!__kmp_compiler_cache_unloaded(compiler_cache, image) &&
       TCR_PTR(*compiler_cache) == cache) {
     KC_TRACE(50, ("__kmp_clear_compiler_cache: zeroing compiler cache %p\n",
@@ -828,17 +830,20 @@ static void __kmp_clear_compiler_cache(void ***compiler_cache, void *image,
 // Clears the compiler's pointers to the cache of tp_cache_addr, of each image
 // that uses the variable, when the cache is freed (the end of the runtime) or
 // abandoned (fork()), so that the next use asks __kmpc_threadprivate_cached for
-// a new one. A pointer whose image is unloaded is skipped
-// (__kmp_compiler_cache_unloaded), and so is one that no longer points at this
-// cache (see __kmp_move_compiler_cache). Called with __kmp_initz_lock held, or
-// in the fork child.
-void __kmp_clear_compiler_caches(kmp_cached_addr_t *tp_cache_addr) {
+// a new one. Unless clear_images, only those that no image holds. A pointer
+// whose image is unloaded is skipped (__kmp_compiler_cache_unloaded), and so is
+// one that no longer points at this cache (see __kmp_move_compiler_cache).
+// Called with __kmp_initz_lock held, or in the fork child.
+void __kmp_clear_compiler_caches(kmp_cached_addr_t *tp_cache_addr,
+                                 bool clear_images) {
   void **cache = tp_cache_addr->addr;
   __kmp_clear_compiler_cache(tp_cache_addr->compiler_cache,
-                             tp_cache_addr->compiler_cache_image, cache);
+                             tp_cache_addr->compiler_cache_image, cache,
+                             clear_images);
   for (kmp_compiler_cache_t *other = tp_cache_addr->other_compiler_caches;
        other; other = other->next)
-    __kmp_clear_compiler_cache(other->compiler_cache, other->image, cache);
+    __kmp_clear_compiler_cache(other->compiler_cache, other->image, cache,
+                               clear_images);
 }
 
 // Records another compiler's pointer to the cache of tp_cache_addr: each image
@@ -1060,7 +1065,12 @@ void __kmpc_threadprivate_register_vec(ident_t *loc, void *data,
   }
 }
 
-void __kmp_cleanup_threadprivate_caches() {
+// Frees the caches, and clears the compiler's pointers to them: those that
+// images hold only if clear_images, not when the library is unloaded, after
+// which no image uses them, so that the loader is not asked about images
+// unloaded before. Those that no image holds (code compiled at run time, which
+// may outlive the library) need no loader and are always cleared.
+void __kmp_cleanup_threadprivate_caches(bool clear_images) {
   kmp_cached_addr_t *ptr = __kmp_threadpriv_cache_list;
 
   // A list that fork() left is not for the end, which asks the loader itself.
@@ -1072,7 +1082,7 @@ void __kmp_cleanup_threadprivate_caches() {
     void **cache = ptr->addr;
     __kmp_threadpriv_cache_list = ptr->next;
     // The compiler's pointers to the cache, which is freed below.
-    __kmp_clear_compiler_caches(ptr);
+    __kmp_clear_compiler_caches(ptr, clear_images);
     ptr->compiler_cache = NULL;
     kmp_compiler_cache_t *other = ptr->other_compiler_caches;
     while (other) {

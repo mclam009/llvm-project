@@ -819,6 +819,14 @@ static void __kmp_init_omptarget() {
 
 /* ------------------------------------------------------------------------ */
 
+// Set when the library is unloaded (its destructor, or DllMain's process
+// detach). The runtime may start again after any other end, when the program
+// uses OpenMP again: after a hard pause, ompt_finalize_tool, the end of a
+// static library's last root thread or its atexit handler (static destructors
+// may run after it). __kmp_cleanup keeps what the program may still refer to
+// unless this is set.
+static bool __kmp_library_unloads = false;
+
 #if KMP_DYNAMIC_LIB
 #if KMP_OS_WINDOWS
 
@@ -834,6 +842,7 @@ BOOL WINAPI DllMain(HINSTANCE hInstDLL, DWORD fdwReason, LPVOID lpReserved) {
 
   case DLL_PROCESS_DETACH:
     KA_TRACE(10, ("DllMain: PROCESS_DETACH T#%d\n", __kmp_gtid_get_specific()));
+    __kmp_library_unloads = true;
 
     // According to Windows* documentation for DllMain entry point:
     // for DLL_PROCESS_DETACH, lpReserved is used for telling the difference:
@@ -6764,6 +6773,7 @@ void __kmp_internal_end_dest(void *specific_gtid) {
 #if KMP_OS_UNIX && KMP_DYNAMIC_LIB
 
 __attribute__((destructor)) void __kmp_internal_end_dtor(void) {
+  __kmp_library_unloads = true;
   __kmp_internal_end_atexit();
 }
 
@@ -9089,7 +9099,10 @@ void __kmp_cleanup(void) {
     __kmp_init_serial = FALSE;
   }
 
-  __kmp_cleanup_threadprivate_caches();
+  // The compiler's pointers to the caches are cleared for the runtime's next
+  // start; those that images hold not when the library is unloaded, which no
+  // start of this library follows.
+  __kmp_cleanup_threadprivate_caches(!__kmp_library_unloads);
 
   for (f = 0; f < __kmp_threads_capacity; f++) {
     if (__kmp_root[f] != NULL) {
@@ -9115,7 +9128,13 @@ void __kmp_cleanup(void) {
   __kmp_old_threads_list = NULL;
 
 #if KMP_USE_DYNAMIC_LOCK
-  __kmp_cleanup_indirect_user_locks();
+  // The program's critical constructs, reductions and locks still refer to the
+  // runtime's locks when the runtime starts again, which it may do after any
+  // end but the library's unloading. They are freed only then.
+  if (__kmp_library_unloads)
+    __kmp_cleanup_indirect_user_locks();
+  else
+    __kmp_keep_indirect_user_locks();
 #else
   __kmp_cleanup_user_locks();
 #endif

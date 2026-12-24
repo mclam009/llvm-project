@@ -1191,6 +1191,10 @@ __kmp_allocate_indirect_lock(void **, kmp_int32, kmp_indirect_locktag_t);
 // Cleans up global states and data structures for managing dynamic user locks.
 extern void __kmp_cleanup_indirect_user_locks();
 
+// Keeps them instead, for the next initialization, when the runtime may start
+// again.
+extern void __kmp_keep_indirect_user_locks();
+
 // Default user lock sequence when not using hinted locks.
 extern kmp_dyna_lockseq_t __kmp_user_lock_seq;
 

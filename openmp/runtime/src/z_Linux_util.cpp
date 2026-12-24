@@ -1391,7 +1391,7 @@ static void __kmp_atfork_child(void) {
     // parent's threads, which the child's new threads with their gtids would
     // find. The caches are abandoned. A pointer whose image is unloaded is
     // skipped, as __kmp_atfork_prepare found: the child asks no loader.
-    __kmp_clear_compiler_caches(__kmp_threadpriv_cache_list);
+    __kmp_clear_compiler_caches(__kmp_threadpriv_cache_list, true);
     __kmp_threadpriv_cache_list = __kmp_threadpriv_cache_list->next;
   }
 

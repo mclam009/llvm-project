@@ -3318,6 +3318,9 @@ kmp_int32 __kmp_get_user_lock_owner(kmp_user_lock_p lck, kmp_uint32 seq) {
   }
 }
 
+// Set by __kmp_keep_indirect_user_locks until the next initialization.
+static bool __kmp_indirect_locks_kept = false;
+
 // Initializes data for dynamic user locks.
 void __kmp_init_dynamic_user_locks() {
   // Initialize jump table for the lock functions
@@ -3346,14 +3349,19 @@ void __kmp_init_dynamic_user_locks() {
   if (__kmp_init_user_locks)
     return;
 
-  // Initialize lock index table
-  __kmp_i_lock_table.nrow_ptrs = KMP_I_LOCK_TABLE_INIT_NROW_PTRS;
-  __kmp_i_lock_table.table = (kmp_indirect_lock_t **)__kmp_allocate(
-      sizeof(kmp_indirect_lock_t *) * KMP_I_LOCK_TABLE_INIT_NROW_PTRS);
-  *(__kmp_i_lock_table.table) = (kmp_indirect_lock_t *)__kmp_allocate(
-      KMP_I_LOCK_CHUNK * sizeof(kmp_indirect_lock_t));
-  __kmp_i_lock_table.next = 0;
-  __kmp_i_lock_table.next_table = nullptr;
+  if (__kmp_indirect_locks_kept) {
+    // The runtime's last end kept the lock table and the locks in it.
+    __kmp_indirect_locks_kept = false;
+  } else {
+    // Initialize lock index table
+    __kmp_i_lock_table.nrow_ptrs = KMP_I_LOCK_TABLE_INIT_NROW_PTRS;
+    __kmp_i_lock_table.table = (kmp_indirect_lock_t **)__kmp_allocate(
+        sizeof(kmp_indirect_lock_t *) * KMP_I_LOCK_TABLE_INIT_NROW_PTRS);
+    *(__kmp_i_lock_table.table) = (kmp_indirect_lock_t *)__kmp_allocate(
+        KMP_I_LOCK_CHUNK * sizeof(kmp_indirect_lock_t));
+    __kmp_i_lock_table.next = 0;
+    __kmp_i_lock_table.next_table = nullptr;
+  }
 
   // Indirect lock size
   __kmp_indirect_lock_size[locktag_ticket] = sizeof(kmp_ticket_lock_t);
@@ -3460,6 +3468,18 @@ void __kmp_cleanup_indirect_user_locks() {
     ptr = next_table;
   }
 
+  __kmp_init_user_locks = FALSE;
+}
+
+// When the runtime ends but may start again (any end but the library's
+// unloading, such as a hard pause), keep the lock table and the locks in it,
+// destroyed or not, for the next initialization, instead of
+// __kmp_cleanup_indirect_user_locks: the name of a critical construct or of a
+// reduction holds a pointer to the indirect lock that the runtime made for it,
+// which the program cannot reset, and an omp_lock_t holds its index in the
+// table, or a pointer into it.
+void __kmp_keep_indirect_user_locks() {
+  __kmp_indirect_locks_kept = true;
   __kmp_init_user_locks = FALSE;
 }
 

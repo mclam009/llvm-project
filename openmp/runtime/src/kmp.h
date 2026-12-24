@@ -4501,8 +4501,9 @@ struct private_common *kmp_threadprivate_insert(int gtid, void *pc_addr,
                                                 size_t pc_size);
 void __kmp_threadprivate_find_unloaded();
 void __kmp_threadprivate_resize_cache(int newCapacity);
-void __kmp_clear_compiler_caches(kmp_cached_addr_t *tp_cache_addr);
-void __kmp_cleanup_threadprivate_caches();
+void __kmp_clear_compiler_caches(kmp_cached_addr_t *tp_cache_addr,
+                                 bool clear_images);
+void __kmp_cleanup_threadprivate_caches(bool clear_images);
 
 // ompc_, kmpc_ entries moved from omp.h.
 #if KMP_OS_WINDOWS
