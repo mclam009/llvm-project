@@ -110,7 +110,8 @@ void *getProperty<void *>(omp_interop_val_t &InteropVal,
   case omp_ipr_device:
     if (InteropVal.device_info.Device)
       return InteropVal.device_info.Device;
-    *Err = omp_irc_no_value;
+    if (Err)
+      *Err = omp_irc_no_value;
     return const_cast<char *>(InteropVal.err_str);
   case omp_ipr_platform:
     return InteropVal.device_info.Platform;
@@ -128,7 +129,7 @@ bool getPropertyCheck(omp_interop_val_t **InteropPtr,
                       omp_interop_property_t Property, int *Err) {
   if (Err)
     *Err = omp_irc_success;
-  if (!InteropPtr) {
+  if (!InteropPtr || !*InteropPtr) {
     if (Err)
       *Err = omp_irc_empty;
     return false;
@@ -170,23 +171,61 @@ __OMP_GET_INTEROP_TY(void *, ptr)
 __OMP_GET_INTEROP_TY(const char *, str)
 #undef __OMP_GET_INTEROP_TY
 
-#define __OMP_GET_INTEROP_TY3(RETURN_TYPE, SUFFIX)                             \
-  RETURN_TYPE omp_get_interop_##SUFFIX(const omp_interop_t interop,            \
-                                       omp_interop_property_t property_id) {   \
-    int err;                                                                   \
-    omp_interop_val_t *interop_val = (omp_interop_val_t *)interop;             \
-    if (!getPropertyCheck(&interop_val, property_id, &err)) {                  \
-      return (RETURN_TYPE)(0);                                                 \
-    }                                                                          \
-    return nullptr;                                                            \
-    return getProperty<RETURN_TYPE>(*interop_val, property_id, &err);          \
-  }
-__OMP_GET_INTEROP_TY3(const char *, name)
-__OMP_GET_INTEROP_TY3(const char *, type_desc)
-__OMP_GET_INTEROP_TY3(const char *, rc_desc)
-#undef __OMP_GET_INTEROP_TY3
-
 extern "C" {
+
+// There are no implementation-defined properties: the properties are
+// omp_ipr_first to -1.
+int omp_get_num_interop_properties(const omp_interop_t interop) { return 0; }
+
+const char *omp_get_interop_name(const omp_interop_t interop,
+                                 omp_interop_property_t property_id) {
+  static const char *Names[] = {"fr_id",       "fr_name",        "vendor",
+                                "vendor_name", "device_num",     "platform",
+                                "device",      "device_context", "targetsync"};
+  static_assert(sizeof(Names) / sizeof(*Names) == -omp_ipr_first);
+  if (property_id < omp_ipr_first ||
+      property_id >= omp_get_num_interop_properties(interop))
+    return nullptr;
+  return Names[omp_ipr_fr_id - property_id];
+}
+
+const char *omp_get_interop_type_desc(const omp_interop_t interop,
+                                      omp_interop_property_t property_id) {
+  // platform, device, device_context and targetsync are handles of the
+  // foreign runtime, which omp_get_interop_ptr returns.
+  static const char *TypeDescs[] = {
+      "omp_interop_fr_t", "const char *", "int",    "const char *", "int",
+      "void *",           "void *",       "void *", "void *"};
+  static_assert(sizeof(TypeDescs) / sizeof(*TypeDescs) == -omp_ipr_first);
+  if (interop == omp_interop_none || property_id < omp_ipr_first ||
+      property_id >= omp_get_num_interop_properties(interop))
+    return nullptr;
+  return TypeDescs[omp_ipr_fr_id - property_id];
+}
+
+const char *omp_get_interop_rc_desc(const omp_interop_t interop,
+                                    omp_interop_rc_t ret_code) {
+  switch (ret_code) {
+  case omp_irc_no_value:
+    return "no meaningful value available";
+  case omp_irc_success:
+    return "successful";
+  case omp_irc_empty:
+    return "the interop object is omp_interop_none";
+  case omp_irc_out_of_range:
+    return "the property ID is out of range";
+  case omp_irc_type_int:
+    return "the property type is int; use omp_get_interop_int";
+  case omp_irc_type_ptr:
+    return "the property type is pointer; use omp_get_interop_ptr";
+  case omp_irc_type_str:
+    return "the property type is string; use omp_get_interop_str";
+  case omp_irc_other:
+    return "the property is not available for the interop object, or another "
+           "error occurred";
+  }
+  return nullptr;
+}
 
 omp_interop_val_t *__tgt_interop_get(ident_t *LocRef, int32_t InteropType,
                                      int64_t DeviceNum, int32_t NumPrefers,

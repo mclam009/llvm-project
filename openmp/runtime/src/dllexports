@@ -581,6 +581,11 @@ kmp_set_disp_num_buffers                    890
     omp_get_interop_int                     807
     omp_get_interop_ptr                     808
     omp_get_interop_str                     809
+    # No longer need to put ordinal numbers
+    omp_get_num_interop_properties
+    omp_get_interop_name
+    omp_get_interop_type_desc
+    omp_get_interop_rc_desc
     omp_in_explicit_task                    769
 
     omp_null_allocator                     DATA

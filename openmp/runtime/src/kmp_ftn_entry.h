@@ -1829,14 +1829,14 @@ const char *FTN_STDCALL FTN_GET_INTEROP_TYPE_DESC(
 }
 
 // libomptarget, if loaded, provides this function
-const char *FTN_STDCALL FTN_GET_INTEROP_RC_DESC(
-    const omp_interop_t interop, omp_interop_property_t property_id) {
+const char *FTN_STDCALL FTN_GET_INTEROP_RC_DESC(const omp_interop_t interop,
+                                                omp_interop_rc_t ret_code) {
 #if (KMP_OS_DARWIN && !ENABLE_LIBOMPTARGET) || KMP_OS_WASI || defined(KMP_STUB)
   return nullptr;
 #else
-  const char *(*fptr)(const omp_interop_t, omp_interop_property_t);
-  if ((*(void **)(&fptr) = KMP_DLSYM_NEXT("omp_get_interop_rec_desc")))
-    return (*fptr)(interop, property_id);
+  const char *(*fptr)(const omp_interop_t, omp_interop_rc_t);
+  if ((*(void **)(&fptr) = KMP_DLSYM_NEXT("omp_get_interop_rc_desc")))
+    return (*fptr)(interop, ret_code);
   return nullptr;
 #endif
 }
