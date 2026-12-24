@@ -1934,12 +1934,16 @@ struct CUDAPluginTy final : public GenericPluginTy {
     if (!ElfOrErr)
       return ElfOrErr.takeError();
 
-    // Get the numeric value for the image's `sm_` value.
+    // Get the numeric value for the image's `sm_` value, and whether it is an
+    // architecture-specific one (sm_90a, sm_100a), as ELFObjectFile reads them.
     const auto Header = ElfOrErr->getELFFile().getHeader();
-    unsigned SM =
-        Header.e_ident[ELF::EI_ABIVERSION] == ELF::ELFABIVERSION_CUDA_V1
-            ? Header.e_flags & ELF::EF_CUDA_SM
-            : (Header.e_flags & ELF::EF_CUDA_SM_MASK) >> ELF::EF_CUDA_SM_OFFSET;
+    bool IsV1 =
+        Header.e_ident[ELF::EI_ABIVERSION] == ELF::ELFABIVERSION_CUDA_V1;
+    unsigned SM = IsV1 ? Header.e_flags & ELF::EF_CUDA_SM
+                       : (Header.e_flags & ELF::EF_CUDA_SM_MASK) >>
+                             ELF::EF_CUDA_SM_OFFSET;
+    bool ArchSpecific = Header.e_flags & (IsV1 ? ELF::EF_CUDA_ACCELERATORS_V1
+                                               : ELF::EF_CUDA_ACCELERATORS);
 
     CUdevice Device;
     CUresult Res = cuDeviceGet(&Device, DeviceId);
@@ -1962,7 +1966,10 @@ struct CUDAPluginTy final : public GenericPluginTy {
 
     // A cubin generated for a certain compute capability is supported to
     // run on any GPU with the same major revision and same or higher minor
-    // revision.
+    // revision; one for an architecture-specific target only on that
+    // architecture.
+    if (ArchSpecific)
+      return Major == ImageMajor && Minor == ImageMinor;
     return Major == ImageMajor && Minor >= ImageMinor;
   }
 };
