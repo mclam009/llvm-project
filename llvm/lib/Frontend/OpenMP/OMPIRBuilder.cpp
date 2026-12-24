@@ -832,6 +832,17 @@ Error OpenMPIRBuilder::FinalizationInfo::mergeFiniBB(IRBuilderBase &Builder,
   return Error::success();
 }
 
+Error OpenMPIRBuilder::FinalizationInfo::createExitBranch(
+    IRBuilderBase &Builder, bool UseExitCB) {
+  if (UseExitCB && ExitCB)
+    return ExitCB(Builder.saveIP());
+  Expected<BasicBlock *> FiniBBOrErr = getFiniBB(Builder);
+  if (!FiniBBOrErr)
+    return FiniBBOrErr.takeError();
+  Builder.CreateBr(*FiniBBOrErr);
+  return Error::success();
+}
+
 Function *OpenMPIRBuilder::getOrCreateRuntimeFunctionPtr(RuntimeFunction FnID) {
   FunctionCallee RTLFn = getOrCreateRuntimeFunction(M, FnID);
   auto *Fn = dyn_cast<llvm::Function>(RTLFn.getCallee());
@@ -1486,13 +1497,11 @@ Error OpenMPIRBuilder::emitCancelationCheckImpl(
                        /* TODO weight */ nullptr, nullptr);
 
   // From the cancellation block we finalize all variables and go to the
-  // post finalization block that is known to the FiniCB callback.
-  auto &FI = FinalizationStack.back();
-  Expected<BasicBlock *> FiniBBOrErr = FI.getFiniBB(Builder);
-  if (!FiniBBOrErr)
-    return FiniBBOrErr.takeError();
+  // post finalization block that is known to the FiniCB callback, through the
+  // entry's ExitCB if the frontend set one.
   Builder.SetInsertPoint(CancellationBlock);
-  Builder.CreateBr(*FiniBBOrErr);
+  if (Error Err = FinalizationStack.back().createExitBranch(Builder))
+    return Err;
 
   // The continuation block is where code generation continues.
   Builder.SetInsertPoint(NonCancellationBlock, NonCancellationBlock->begin());
@@ -2978,15 +2987,12 @@ OpenMPIRBuilder::InsertPointOrErrorTy OpenMPIRBuilder::createTaskgroup(
                    ThreadID](InsertPointTy IP) -> Error {
       IRBuilderBase::InsertPointGuard IPG(Builder);
       Builder.restoreIP(IP);
-      Expected<BasicBlock *> RegionFiniBB =
-          FinalizationStack[RegionIndex].getFiniBB(Builder);
-      if (!RegionFiniBB)
-        return RegionFiniBB.takeError();
-      Builder.SetInsertPoint(Builder.CreateBr(*RegionFiniBB));
       createRuntimeFunctionCall(
           getOrCreateRuntimeFunctionPtr(OMPRTL___kmpc_end_taskgroup),
           {Ident, ThreadID});
-      return Error::success();
+      // Leave the scopes of the frontend between the taskgroup and the
+      // region, if the region's entry has an ExitCB.
+      return FinalizationStack[RegionIndex].createExitBranch(Builder);
     };
     FinalizationStack.push_back(
         {FiniCB, OMPD_parallel, /*IsCancellable=*/true});

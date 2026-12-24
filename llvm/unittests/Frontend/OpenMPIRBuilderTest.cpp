@@ -8757,6 +8757,114 @@ TEST_F(OpenMPIRBuilderTest, CreateTaskgroupCancellableParallel) {
   EXPECT_FALSE(CallIn(RegionFiniBB));
 }
 
+// A frontend sets the ExitCB of a cancellable region's entry to leave scopes of
+// its own (think C++ destructors) on the way out of the region: the callback
+// replaces the branch from each cancellation point of the region to the
+// region's finalization block, and the branch from the finalization of a
+// taskgroup in the region. This one calls printf, then branches to the
+// finalization block with createExitBranch(Builder, /*UseExitCB=*/false).
+TEST_F(OpenMPIRBuilderTest, CancellationExitCallback) {
+  using InsertPointTy = OpenMPIRBuilder::InsertPointTy;
+  OpenMPIRBuilder OMPBuilder(*M);
+  OMPBuilder.initialize();
+  F->setName("func");
+  IRBuilder<> Builder(BB);
+
+  BasicBlock *CBB = BasicBlock::Create(Ctx, "", F);
+  new UnreachableInst(Ctx, CBB);
+  unsigned NumFiniCalls = 0;
+  auto ParallelFiniCB = [&](InsertPointTy IP) {
+    ++NumFiniCalls;
+    ASSERT_NE(IP.getBlock(), nullptr);
+    ASSERT_EQ(IP.getBlock()->end(), IP.getPoint());
+    UncondBrInst::Create(CBB, IP.getBlock());
+  };
+  OMPBuilder.pushFinalizationCB(
+      {FINICB_WRAPPER(ParallelFiniCB), OMPD_parallel, true});
+  SmallVector<CallInst *> ExitCalls;
+  OMPBuilder.FinalizationStack.back().ExitCB = [&](InsertPointTy IP) -> Error {
+    IRBuilder<>::InsertPointGuard IPG(Builder);
+    Builder.restoreIP(IP);
+    EXPECT_EQ(IP.getBlock()->getTerminatorOrNull(), nullptr);
+    ExitCalls.push_back(createPrintfCall(Builder, "exit\\n", {}));
+    return OMPBuilder.FinalizationStack.front().createExitBranch(
+        Builder, /*UseExitCB=*/false);
+  };
+
+  // An explicit barrier, a cancel construct, and a barrier in a taskgroup.
+  BasicBlock *AllocaBB = Builder.GetInsertBlock();
+  BasicBlock *BodyBB = splitBB(Builder, /*CreateBranch=*/true, "alloca.split");
+  Builder.SetInsertPoint(BodyBB, BodyBB->getFirstInsertionPt());
+  ASSERT_EXPECTED_INIT(
+      InsertPointTy, BarrierIP,
+      OMPBuilder.createBarrier(Builder.saveIP(), OMPD_barrier));
+  Builder.restoreIP(BarrierIP);
+  ASSERT_EXPECTED_INIT(
+      InsertPointTy, CancelIP,
+      OMPBuilder.createCancel(Builder.saveIP(), nullptr, OMPD_parallel));
+  Builder.restoreIP(CancelIP);
+  auto BodyGenCB = [&](InsertPointTy AllocaIP, InsertPointTy CodeGenIP,
+                       ArrayRef<BasicBlock *> DeallocBlocks) -> Error {
+    Builder.restoreIP(CodeGenIP);
+    OpenMPIRBuilder::InsertPointOrErrorTy IP =
+        OMPBuilder.createBarrier(Builder.saveIP(), OMPD_barrier);
+    if (!IP)
+      return IP.takeError();
+    Builder.restoreIP(*IP);
+    return Error::success();
+  };
+  ASSERT_EXPECTED_INIT(
+      InsertPointTy, AfterIP,
+      OMPBuilder.createTaskgroup(
+          Builder.saveIP(),
+          InsertPointTy(AllocaBB, AllocaBB->getFirstInsertionPt()), {},
+          BodyGenCB));
+  OMPBuilder.popFinalizationCB();
+  Builder.restoreIP(AfterIP);
+  Builder.CreateRetVoid();
+  OMPBuilder.finalize();
+  EXPECT_FALSE(verifyModule(*M, &errs()));
+
+  // The region's finalization block, made once, leads to its exit.
+  EXPECT_EQ(NumFiniCalls, 1U);
+  ASSERT_EQ(ExitCalls.size(), 3U);
+  BasicBlock *RegionFiniBB = ExitCalls[0]->getParent()->getUniqueSuccessor();
+  ASSERT_NE(RegionFiniBB, nullptr);
+  EXPECT_EQ(RegionFiniBB->getUniqueSuccessor(), CBB);
+  for (CallInst *Call : ExitCalls)
+    EXPECT_EQ(Call->getParent()->getUniqueSuccessor(), RegionFiniBB);
+
+  // The barrier and the cancel construct call the frontend's exit in their
+  // cancellation blocks.
+  SmallVector<CallInst *> Barriers;
+  findCalls(F, omp::RuntimeFunction::OMPRTL___kmpc_cancel_barrier, OMPBuilder,
+            Barriers);
+  ASSERT_EQ(Barriers.size(), 2U);
+  if (Barriers[0]->getParent() != BodyBB)
+    std::swap(Barriers[0], Barriers[1]);
+  EXPECT_EQ(Barriers[0]->getParent(), BodyBB);
+  CallInst *Cancel =
+      findSingleCall(F, omp::RuntimeFunction::OMPRTL___kmpc_cancel, OMPBuilder);
+  ASSERT_NE(Cancel, nullptr);
+  auto CnclBB = [](CallInst *Call) {
+    auto *Br = dyn_cast<CondBrInst>(Call->getParent()->getTerminator());
+    return Br ? Br->getSuccessor(1) : nullptr;
+  };
+  EXPECT_EQ(CnclBB(Barriers[0]), ExitCalls[0]->getParent());
+  EXPECT_EQ(CnclBB(Cancel), ExitCalls[1]->getParent());
+
+  // The barrier in the taskgroup goes to the taskgroup's finalization, which
+  // ends the taskgroup and then calls the region's exit.
+  BasicBlock *TaskgroupFiniBB = CnclBB(Barriers[1])->getUniqueSuccessor();
+  ASSERT_NE(TaskgroupFiniBB, nullptr);
+  EXPECT_EQ(TaskgroupFiniBB, ExitCalls[2]->getParent());
+  auto *EndTaskgroup = dyn_cast_or_null<CallInst>(ExitCalls[2]->getPrevNode());
+  ASSERT_NE(EndTaskgroup, nullptr);
+  EXPECT_EQ(EndTaskgroup->getCalledFunction(),
+            OMPBuilder.getOrCreateRuntimeFunctionPtr(
+                omp::RuntimeFunction::OMPRTL___kmpc_end_taskgroup));
+}
+
 // This test ensures loop fusion does not leave orphaned non-entry blocks.
 // It's a regression test for SmallPtrSet::remove_if behavior change from
 // #197637.

@@ -602,6 +602,28 @@ public:
     LLVM_ABI Error mergeFiniBB(IRBuilderBase &Builder,
                                BasicBlock *ExistingFiniBB);
 
+    /// Terminate the block at the insertion point of \p Builder, which a
+    /// thread takes on its way out of the construct after a cancellation,
+    /// with a branch to the finalization of this entry: through ExitCB if it
+    /// is set and \p UseExitCB, otherwise straight to the finalization block.
+    LLVM_ABI Error createExitBranch(IRBuilderBase &Builder,
+                                    bool UseExitCB = true);
+
+    /// Optional callback that a frontend sets while it generates the body of
+    /// the construct, to leave scopes of its own on the way out of a
+    /// cancelled construct (think C++ destructors). If set, it is called in
+    /// place of the branch to the finalization block from each cancellation
+    /// point of the construct, and from the finalization of an entry above
+    /// this one that goes on through createExitBranch (a taskgroup's), with
+    /// the insertion point at the end of an unterminated block; it must
+    /// terminate the block with control flow that leads to
+    /// createExitBranch(Builder, /*UseExitCB=*/false), or to the ExitCB that
+    /// it replaced. Entries above this one that branch to its finalization
+    /// block directly (a section's in createSection, the pass-through entries
+    /// of MLIR's translation) bypass the callback, so no scope of the frontend
+    /// may lie between them and this construct.
+    FinalizeCallbackTy ExitCB;
+
   private:
     /// Access via getFiniBB.
     BasicBlock *FiniBB = nullptr;

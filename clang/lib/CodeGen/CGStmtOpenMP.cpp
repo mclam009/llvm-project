@@ -2068,6 +2068,61 @@ std::string CodeGenFunction::OMPBuilderCBHelpers::getNameWithSeparators(
   return OS.str().str();
 }
 
+CodeGenFunction::OMPBuilderCBHelpers::CancelExitRAII::CancelExitRAII(
+    CodeGenFunction &CGF)
+    : CGF(CGF), OMPBuilder(CGF.CGM.getOpenMPRuntime().getOMPBuilder()) {
+  auto &Stack = OMPBuilder.FinalizationStack;
+  if (Stack.empty() || !Stack.back().IsCancellable)
+    return;
+  Index = Stack.size() - 1;
+  Exit = CGF.getJumpDestInCurrentScope("omp.cancel.exit");
+  OldExitCB = Stack.back().ExitCB;
+  // A cancellation exit that leaves cleanups of the body runs them on its way
+  // to Exit, which leads to the region's finalization (below). One that
+  // leaves none, at the start of the body or in a scope without cleanups,
+  // branches as it would without the callback, so that the finalization
+  // block is the same.
+  auto ExitCB = [&CGF = CGF, &OMPBuilder = OMPBuilder, I = *Index, Exit = Exit,
+                 OldExitCB = OldExitCB](InsertPointTy IP) -> llvm::Error {
+    EHScopeStack::stable_iterator TopCleanup =
+        CGF.EHStack.getInnermostActiveNormalCleanup();
+    if (TopCleanup == CGF.EHStack.stable_end() ||
+        TopCleanup.encloses(Exit.getScopeDepth())) {
+      if (OldExitCB)
+        return OldExitCB(IP);
+      llvm::IRBuilderBase::InsertPointGuard IPG(OMPBuilder.Builder);
+      OMPBuilder.Builder.restoreIP(IP);
+      return OMPBuilder.FinalizationStack[I].createExitBranch(
+          OMPBuilder.Builder, /*UseExitCB=*/false);
+    }
+    CGBuilderTy::InsertPointGuard IPG(CGF.Builder);
+    CGF.Builder.restoreIP(IP);
+    CGF.EmitBranchThroughCleanup(Exit);
+    return llvm::Error::success();
+  };
+  Stack.back().ExitCB = std::move(ExitCB);
+}
+
+CodeGenFunction::OMPBuilderCBHelpers::CancelExitRAII::~CancelExitRAII() {
+  if (!Index)
+    return;
+  auto &Stack = OMPBuilder.FinalizationStack;
+  assert(Stack.size() == *Index + 1 &&
+         "Unbalanced finalization stack in an OpenMP region body!");
+  Stack[*Index].ExitCB = std::move(OldExitCB);
+  llvm::BasicBlock *ExitBB = Exit.getBlock();
+  if (ExitBB->use_empty()) {
+    delete ExitBB;
+    return;
+  }
+  // The exits that left cleanups end here, after them: go on to the region's
+  // finalization as an exit from the start of the body would.
+  CGF.CurFn->insert(CGF.CurFn->end(), ExitBB);
+  llvm::IRBuilderBase::InsertPointGuard IPG(OMPBuilder.Builder);
+  OMPBuilder.Builder.SetInsertPoint(ExitBB);
+  cantFail(Stack[*Index].createExitBranch(OMPBuilder.Builder));
+}
+
 void CodeGenFunction::OMPBuilderCBHelpers::EmitOMPInlinedRegionBody(
     CodeGenFunction &CGF, const Stmt *RegionBodyStmt, InsertPointTy AllocaIP,
     InsertPointTy CodeGenIP, Twine RegionName) {
@@ -2078,6 +2133,8 @@ void CodeGenFunction::OMPBuilderCBHelpers::EmitOMPInlinedRegionBody(
 
   {
     OMPBuilderCBHelpers::InlinedRegionBodyRAII IRB(CGF, AllocaIP, *FiniBB);
+    OMPBuilderCBHelpers::CancelExitRAII CancelExits(CGF);
+    CodeGenFunction::RunCleanupsScope BodyScope(CGF);
     CGF.EmitStmt(RegionBodyStmt);
   }
 
@@ -2095,6 +2152,8 @@ void CodeGenFunction::OMPBuilderCBHelpers::EmitOMPOutlinedRegionBody(
 
   {
     OMPBuilderCBHelpers::OutlinedRegionBodyRAII IRB(CGF, AllocaIP, *FiniBB);
+    OMPBuilderCBHelpers::CancelExitRAII CancelExits(CGF);
+    CodeGenFunction::RunCleanupsScope BodyScope(CGF);
     CGF.EmitStmt(RegionBodyStmt);
   }
 

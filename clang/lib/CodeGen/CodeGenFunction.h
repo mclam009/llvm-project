@@ -2047,6 +2047,8 @@ public:
 
       llvm::AssertingVH<llvm::Instruction> OldAllocaIP;
       CodeGenFunction::JumpDest OldReturnBlock;
+      RawAddress OldNormalCleanupDest = RawAddress::invalid();
+      llvm::BasicBlock *OldUnreachableBlock;
       CodeGenFunction &CGF;
 
     public:
@@ -2060,11 +2062,29 @@ public:
 
         OldReturnBlock = CGF.ReturnBlock;
         CGF.ReturnBlock = CGF.getJumpDestInCurrentScope(&RetBB);
+
+        // The outlined region needs a cleanup destination slot of its own,
+        // among its allocas, and an unreachable block of its own for the
+        // dispatch of its cleanups: the enclosing function's would be shared
+        // by its threads, or keep it from being outlined, and the region's
+        // are outlined with it.
+        OldNormalCleanupDest = CGF.NormalCleanupDest;
+        CGF.NormalCleanupDest = RawAddress::invalid();
+        OldUnreachableBlock = CGF.UnreachableBlock;
+        CGF.UnreachableBlock = nullptr;
       }
 
       ~OutlinedRegionBodyRAII() {
         CGF.AllocaInsertPt = OldAllocaIP;
         CGF.ReturnBlock = OldReturnBlock;
+        CGF.NormalCleanupDest = OldNormalCleanupDest;
+        if (llvm::BasicBlock *BB = CGF.UnreachableBlock) {
+          if (BB->use_empty())
+            delete BB;
+          else
+            CGF.CurFn->insert(CGF.CurFn->end(), BB);
+        }
+        CGF.UnreachableBlock = OldUnreachableBlock;
       }
     };
 
@@ -2099,6 +2119,29 @@ public:
       }
 
       ~InlinedRegionBodyRAII() { CGF.AllocaInsertPt = OldAllocaIP; }
+    };
+
+    /// RAII that, while the body of a cancellable OpenMPIRBuilder region is
+    /// emitted, sends the cancellation exits of the region through the
+    /// cleanups of the scopes of the body that they leave (think C++
+    /// destructors). Construct it at the start of the body, where the
+    /// finalization entry of the region is on top of the OpenMPIRBuilder's
+    /// finalization stack, and destroy it once the body's cleanups have been
+    /// popped. An exit that leaves no cleanup branches as it would without
+    /// it.
+    class CancelExitRAII {
+      CodeGenFunction &CGF;
+      llvm::OpenMPIRBuilder &OMPBuilder;
+      /// The region's entry in the finalization stack, if it is cancellable.
+      std::optional<size_t> Index;
+      /// Where the exits that leave cleanups go, at the start of the body.
+      CodeGenFunction::JumpDest Exit;
+      /// The ExitCB of the entry when the body started.
+      llvm::OpenMPIRBuilder::FinalizeCallbackTy OldExitCB;
+
+    public:
+      CancelExitRAII(CodeGenFunction &CGF);
+      ~CancelExitRAII();
     };
   };
 
