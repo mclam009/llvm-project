@@ -70,6 +70,23 @@ else()
 endif()
 if(TARGET tsan)
   set(OPENMP_TEST_COMPILER_HAS_TSAN_FLAGS 1)
+elseif("${OPENMP_TEST_C_COMPILER}" STREQUAL "${CMAKE_C_COMPILER}")
+  # A runtimes build that does not build compiler-rt tests with the compiler
+  # that builds it, whose TSan runtime, if any, was built before: check that it
+  # links a program with TSan.
+  include(CheckCSourceCompiles)
+  include(CMakePushCheckState)
+  cmake_push_check_state()
+  set(CMAKE_REQUIRED_FLAGS "-fsanitize=thread")
+  set(CMAKE_REQUIRED_LINK_OPTIONS "-fsanitize=thread")
+  check_c_source_compiles("int main(void) { return 0; }"
+                          OPENMP_TEST_COMPILER_LINKS_TSAN)
+  cmake_pop_check_state()
+  if(OPENMP_TEST_COMPILER_LINKS_TSAN)
+    set(OPENMP_TEST_COMPILER_HAS_TSAN_FLAGS 1)
+  else()
+    set(OPENMP_TEST_COMPILER_HAS_TSAN_FLAGS 0)
+  endif()
 else()
   set(OPENMP_TEST_COMPILER_HAS_TSAN_FLAGS 0)
 endif()
