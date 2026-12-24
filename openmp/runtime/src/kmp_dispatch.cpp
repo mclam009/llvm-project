@@ -2572,8 +2572,10 @@ void __kmp_dispatch_leave_cancelled(kmp_int32 gtid, void *codeptr) {
   // The private buffer that __kmp_dispatch_next uses
   dispatch_private_info_t *pr =
       active ? disp->th_dispatch_pr_current : disp->th_disp_buffer;
+  // Not in a construct that __kmp_dispatch_init began; a construct that
+  // __kmpc_sections_init began ends in __kmpc_end_sections.
   if (pr == NULL || !pr->flags.in_progress)
-    return; // not in a construct that __kmp_dispatch_init began
+    return;
   KD_TRACE(100, ("__kmp_dispatch_leave_cancelled: T#%d\n", gtid));
   pr->flags.in_progress = FALSE;
   if (active) {
@@ -2790,18 +2792,27 @@ void __kmpc_end_sections(ident_t *loc, kmp_int32 gtid) {
 
   KD_TRACE(100, ("__kmpc_end_sections: T#%d called\n", gtid));
 
-  if (!active) {
-    // In active case call finalization is done in __kmpc_next_section
-#if OMPT_SUPPORT && OMPT_OPTIONAL
-    if (ompt_enabled.ompt_callback_work) {
-      ompt_team_info_t *team_info = __ompt_get_teaminfo(0, NULL);
-      ompt_task_info_t *task_info = __ompt_get_task_info_object(0);
-      ompt_callbacks.ompt_callback(ompt_callback_work)(
-          ompt_work_sections, ompt_scope_end, &(team_info->parallel_data),
-          &(task_info->task_data), 0, OMPT_GET_RETURN_ADDRESS(0));
-    }
-#endif
+  if (active) {
+    // __kmpc_next_section ends the thread's part of the construct when it
+    // finds no section left. A thread that leaves the construct at a
+    // cancellation point does not get there, so forget the construct here;
+    // the barrier that ends the construct retires its shared buffer.
+    kmp_disp_t *disp = th->th.th_dispatch;
+    disp->th_deo_fcn = NULL;
+    disp->th_dxo_fcn = NULL;
+    disp->th_dispatch_sh_current = NULL;
+    disp->th_dispatch_pr_current = NULL;
   }
+#if OMPT_SUPPORT && OMPT_OPTIONAL
+  // The thread's part of the construct ends here, in a team as well
+  if (ompt_enabled.ompt_callback_work) {
+    ompt_team_info_t *team_info = __ompt_get_teaminfo(0, NULL);
+    ompt_task_info_t *task_info = __ompt_get_task_info_object(0);
+    ompt_callbacks.ompt_callback(ompt_callback_work)(
+        ompt_work_sections, ompt_scope_end, &(team_info->parallel_data),
+        &(task_info->task_data), 0, OMPT_GET_RETURN_ADDRESS(0));
+  }
+#endif
 
   KMP_POP_PARTITIONED_TIMER();
   KD_TRACE(100, ("__kmpc_end_sections: T#%d returned\n", gtid));
