@@ -1063,11 +1063,24 @@ struct CUDADeviceTy : public GenericDeviceTy {
     if (!Interop)
       return Plugin::success();
 
-    if (Interop->async_info)
+    CUstream Stream = nullptr;
+    if (Interop->async_info) {
+      Stream = reinterpret_cast<CUstream>(Interop->async_info->Queue);
       delete Interop->async_info;
-
+    }
     delete Interop;
-    return Plugin::success();
+
+    // A targetsync object took its stream from the pool (createInterop): give
+    // it back, once, with the object, after the work queued on it. Without
+    // this every init and destroy kept a stream, and the pool grew with them.
+    if (!Stream)
+      return Plugin::success();
+    if (auto Err = setContext())
+      return Err;
+    CUresult Res = cuStreamSynchronize(Stream);
+    if (auto Err = Plugin::check(Res, "error in cuStreamSynchronize: %s"))
+      return Err;
+    return CUDAStreamManager.returnResource(Stream);
   }
 
   Error enqueueHostCallImpl(void (*Callback)(void *), void *UserData,
