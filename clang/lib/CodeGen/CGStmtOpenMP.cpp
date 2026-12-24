@@ -7901,8 +7901,23 @@ void CodeGenFunction::EmitOMPTargetTeamsDistributeParallelForSimdDirective(
 
 void CodeGenFunction::EmitOMPCancellationPointDirective(
     const OMPCancellationPointDirective &S) {
+  OpenMPDirectiveKind CancelRegion = S.getCancelRegion();
+  if (CGM.getLangOpts().OpenMPIRBuilder &&
+      (CancelRegion == OMPD_parallel || CancelRegion == OMPD_sections)) {
+    // As for the cancel construct: the regions that the OpenMPIRBuilder
+    // generates have no CGOpenMPRegionInfo, from which
+    // emitCancellationPointCall learns whether the region can be cancelled;
+    // their entry on the finalization stack tells, and leads to their exit.
+    llvm::OpenMPIRBuilder &OMPBuilder = CGM.getOpenMPRuntime().getOMPBuilder();
+    if (OMPBuilder.isLastFinalizationInfoCancellable(CancelRegion)) {
+      llvm::OpenMPIRBuilder::InsertPointTy AfterIP =
+          cantFail(OMPBuilder.createCancellationPoint(Builder, CancelRegion));
+      Builder.restoreIP(AfterIP);
+      return;
+    }
+  }
   CGM.getOpenMPRuntime().emitCancellationPointCall(*this, S.getBeginLoc(),
-                                                   S.getCancelRegion());
+                                                   CancelRegion);
 }
 
 void CodeGenFunction::EmitOMPCancelDirective(const OMPCancelDirective &S) {
