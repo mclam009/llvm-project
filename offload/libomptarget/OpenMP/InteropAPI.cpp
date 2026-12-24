@@ -294,6 +294,12 @@ omp_interop_val_t *__tgt_interop_get(ident_t *LocRef, int32_t InteropType,
   }
 
   Interop = Device.RTL->create_interop(DeviceNum, InteropType, &InteropSpec);
+  if (!Interop) {
+    // The plugin reported why; the construct gets no object.
+    ODBG(ODT_Interface) << "Couldn't create an interop object on device number "
+                        << DeviceNum;
+    return omp_interop_none;
+  }
   ODBG(ODT_Interface) << "Created an interop " << Interop
                       << " from device number " << DeviceNum;
 

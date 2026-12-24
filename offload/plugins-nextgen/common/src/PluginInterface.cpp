@@ -1950,8 +1950,8 @@ GenericPluginTy::create_interop(int32_t ID, int32_t InteropContext,
   auto &Device = getDevice(ID);
   auto InteropOrErr = Device.createInterop(InteropContext, *InteropSpec);
   if (!InteropOrErr) {
-    REPORT() << "Failure to create interop object for device " << InteropSpec
-             << ": " << toString(InteropOrErr.takeError());
+    REPORT() << "Failure to create interop object for device " << ID << ": "
+             << toString(InteropOrErr.takeError());
     return nullptr;
   }
   return *InteropOrErr;

@@ -1942,14 +1942,21 @@ protected:
   Error resizeResourcePoolImpl(uint32_t OldSize, uint32_t NewSize) {
     assert(OldSize != NewSize && "Resizing to the same size");
 
-    if (auto Err = Device.setContext())
+    // If a resource cannot be created, the pool keeps the ones before it and
+    // drops the empty entries after them, which it would otherwise give out.
+    if (auto Err = Device.setContext()) {
+      if (OldSize < NewSize)
+        ResourcePool.resize(OldSize);
       return Err;
+    }
 
     if (OldSize < NewSize) {
       // Create new resources.
       for (uint32_t I = OldSize; I < NewSize; ++I) {
-        if (auto Err = ResourcePool[I].create(Device))
+        if (auto Err = ResourcePool[I].create(Device)) {
+          ResourcePool.resize(I);
           return Err;
+        }
       }
     } else {
       // Destroy the obsolete resources.

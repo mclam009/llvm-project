@@ -1034,7 +1034,8 @@ struct CUDADeviceTy : public GenericDeviceTy {
 
   Expected<omp_interop_val_t *>
   createInterop(int32_t InteropType, interop_spec_t &InteropSpec) override {
-    auto *Ret = new omp_interop_val_t(
+    // Owned here until it is returned: an error below frees it.
+    auto Ret = std::make_unique<omp_interop_val_t>(
         DeviceId, static_cast<kmp_interop_type_t>(InteropType));
     Ret->fr_id = tgt_fr_cuda;
     Ret->vendor_id = omp_vendor_nvidia;
@@ -1047,16 +1048,18 @@ struct CUDADeviceTy : public GenericDeviceTy {
     }
 
     if (InteropType == kmp_interop_type_targetsync) {
-      Ret->async_info = new __tgt_async_info();
       if (auto Err = setContext())
         return Err;
       CUstream Stream;
       if (auto Err = CUDAStreamManager.getResource(Stream))
         return Err;
 
+      // Only an object that holds a stream of the pool has async_info, which
+      // releaseInterop returns the stream from.
+      Ret->async_info = new __tgt_async_info();
       Ret->async_info->Queue = Stream;
     }
-    return Ret;
+    return Ret.release();
   }
 
   Error releaseInterop(omp_interop_val_t *Interop) override {
