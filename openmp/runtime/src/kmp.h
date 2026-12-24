@@ -1821,12 +1821,23 @@ typedef void *(*kmpc_cctor_vec)(void *, void *,
 @}
 */
 
+/* another compiler's pointer to a threadprivate cache: each image (the
+   executable, a shared library) that uses the variable has its own pointer,
+   and they share the cache */
+typedef struct kmp_compiler_cache {
+  void ***compiler_cache;
+  void *image; /* the image that holds compiler_cache, or NULL */
+  struct kmp_compiler_cache *next;
+} kmp_compiler_cache_t;
+
 /* keeps tracked of threadprivate cache allocations for cleanup later */
 typedef struct kmp_cached_addr {
   void **addr; /* address of allocated cache */
   void ***compiler_cache; /* pointer to compiler's cache */
   void *data; /* pointer to global data */
   struct kmp_cached_addr *next; /* pointer to next cached address */
+  kmp_compiler_cache_t *other_compiler_caches; /* of the other images */
+  void *compiler_cache_image; /* the image that holds compiler_cache, or NULL */
 } kmp_cached_addr_t;
 
 struct private_data {
@@ -4019,6 +4030,7 @@ extern void __kmp_thread_sleep(int millis);
 extern void __kmp_common_initialize(void);
 extern void __kmp_common_destroy(void);
 extern void __kmp_common_destroy_gtid(int gtid);
+extern void __kmp_common_free_gtid(int gtid);
 
 #if KMP_OS_UNIX
 extern void __kmp_register_atfork(void);
@@ -4487,7 +4499,9 @@ void kmp_threadprivate_insert_private_data(int gtid, void *pc_addr,
 struct private_common *kmp_threadprivate_insert(int gtid, void *pc_addr,
                                                 void *data_addr,
                                                 size_t pc_size);
+void __kmp_threadprivate_find_unloaded();
 void __kmp_threadprivate_resize_cache(int newCapacity);
+void __kmp_clear_compiler_caches(kmp_cached_addr_t *tp_cache_addr);
 void __kmp_cleanup_threadprivate_caches();
 
 // ompc_, kmpc_ entries moved from omp.h.

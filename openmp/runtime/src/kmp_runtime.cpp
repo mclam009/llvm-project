@@ -4600,6 +4600,9 @@ static int __kmp_reset_root(int gtid, kmp_root_t *root) {
     __kmp_free(root->r.r_uber_thread->th.th_cg_roots);
     root->r.r_uber_thread->th.th_cg_roots = NULL;
   }
+  // The root's threadprivate copies, which the next thread with this gtid
+  // would find otherwise.
+  __kmp_common_free_gtid(gtid);
   __kmp_reap_thread(root->r.r_uber_thread, 1);
 
   // We canot put root thread to __kmp_thread_pool, so we have to reap it
@@ -4611,7 +4614,27 @@ static int __kmp_reset_root(int gtid, kmp_root_t *root) {
   return n;
 }
 
-void __kmp_unregister_root_current_thread(int gtid) {
+// A root thread that ends waits for its proxy, detached and hidden helper
+// tasks, and may run tasks while it waits, such as one that depended on a
+// detached task.
+static void __kmp_root_wait_proxy_tasks(kmp_info_t *thread) {
+  kmp_task_team_t *task_team = thread->th.th_task_team;
+  if (task_team != NULL && (task_team->tt.tt_found_proxy_tasks ||
+                            task_team->tt.tt_hidden_helper_task_encountered)) {
+#if OMPT_SUPPORT
+    // the runtime is shutting down so we won't report any events
+    thread->th.ompt_thread_info.state = ompt_state_undefined;
+#endif
+    __kmp_task_team_wait(thread, thread->th.th_team USE_ITT_BUILD_ARG(NULL));
+  }
+}
+
+// destroy_threadprivate is false when the library itself ends (its destructor
+// or exit handler, as when a root thread calls exit()), which may come after
+// the program's static objects are gone, which the destructors of the root's
+// threadprivate copies may use; the copies are then freed without them.
+void __kmp_unregister_root_current_thread(int gtid,
+                                          bool destroy_threadprivate) {
   KA_TRACE(1, ("__kmp_unregister_root_current_thread: enter T#%d\n", gtid));
   /* this lock should be ok, since unregister_root_current_thread is never
      called during an abort, only during a normal close. furthermore, if you
@@ -4633,18 +4656,24 @@ void __kmp_unregister_root_current_thread(int gtid) {
 
   KMP_MB();
 
-  kmp_info_t *thread = __kmp_threads[gtid];
-  kmp_team_t *team = thread->th.th_team;
-  kmp_task_team_t *task_team = thread->th.th_task_team;
-
   // we need to wait for the proxy tasks before finishing the thread
-  if (task_team != NULL && (task_team->tt.tt_found_proxy_tasks ||
-                            task_team->tt.tt_hidden_helper_task_encountered)) {
-#if OMPT_SUPPORT
-    // the runtime is shutting down so we won't report any events
-    thread->th.ompt_thread_info.state = ompt_state_undefined;
-#endif
-    __kmp_task_team_wait(thread, team USE_ITT_BUILD_ARG(NULL));
+  kmp_info_t *thread = __kmp_threads[gtid];
+  __kmp_root_wait_proxy_tasks(thread);
+
+  if (destroy_threadprivate && thread->th.th_pri_head != NULL) {
+    // Destroy the root's threadprivate copies on the root, as a worker's are
+    // at the end of __kmp_launch_thread: after the wait, in which the root may
+    // run tasks that use them, and without the lock, which a destructor that
+    // uses OpenMP may need. __kmp_reset_root frees them.
+    __kmp_release_bootstrap_lock(&__kmp_forkjoin_lock);
+    __kmp_common_destroy_gtid(gtid);
+    __kmp_acquire_bootstrap_lock(&__kmp_forkjoin_lock);
+    if (TCR_4(__kmp_global.g.g_done) || !__kmp_init_serial) {
+      __kmp_release_bootstrap_lock(&__kmp_forkjoin_lock);
+      return;
+    }
+    // A destructor may have made more tasks to wait for.
+    __kmp_root_wait_proxy_tasks(thread);
   }
 
   __kmp_reset_root(gtid, root);
@@ -7261,7 +7290,7 @@ void __kmp_internal_end_library(int gtid_req) {
         KA_TRACE(
             10,
             ("__kmp_internal_end_library: unregistering sibling T#%d\n", gtid));
-        __kmp_unregister_root_current_thread(gtid);
+        __kmp_unregister_root_current_thread(gtid, false);
       }
     } else {
 /* worker threads may call this function through the atexit handler, if they
@@ -7383,7 +7412,7 @@ void __kmp_internal_end_thread(int gtid_req) {
       } else {
         KA_TRACE(10, ("__kmp_internal_end_thread: unregistering sibling T#%d\n",
                       gtid));
-        __kmp_unregister_root_current_thread(gtid);
+        __kmp_unregister_root_current_thread(gtid, true);
         if (gtid_req < 0) {
           // A hard pause returns to its caller, unlike the TLS destructor.
           __kmp_gtid_set_specific(-1);

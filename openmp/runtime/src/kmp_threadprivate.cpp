@@ -14,6 +14,16 @@
 #include "kmp_i18n.h"
 #include "kmp_itt.h"
 
+// __kmp_compiler_cache_image asks dl_iterate_phdr on ELF systems. A build may
+// set this to compile that query elsewhere, with a <link.h> of its own.
+#ifndef KMP_TP_DL_ITERATE_PHDR
+#define KMP_TP_DL_ITERATE_PHDR                                                 \
+  (KMP_OS_UNIX && !KMP_OS_DARWIN && !KMP_OS_WASI && !KMP_OS_AIX)
+#endif
+#if KMP_TP_DL_ITERATE_PHDR
+#include <link.h>
+#endif
+
 #define USE_CHECKS_COMMON
 
 #define KMP_INLINE_SUBR 1
@@ -128,8 +138,8 @@ static void __kmp_copy_common_data(void *pc_addr, struct private_data *d) {
 /* we are called from __kmp_serial_initialize() with __kmp_initz_lock held. */
 void __kmp_common_initialize(void) {
   if (!TCR_4(__kmp_init_common)) {
-    int q;
 #ifdef KMP_DEBUG
+    int q;
     int gtid;
 #endif
 
@@ -148,8 +158,12 @@ void __kmp_common_initialize(void) {
       }
 #endif /* KMP_DEBUG */
 
-    for (q = 0; q < KMP_HASH_TABLE_SIZE; ++q)
-      __kmp_threadprivate_d_table.data[q] = 0;
+    // Keep __kmp_threadprivate_d_table: it starts empty, and what it holds
+    // belongs to the program, not to this instance of the runtime. The
+    // compiler registers a variable's constructor and destructor once, at
+    // static initialization, so a table cleared here after a hard pause would
+    // make the next copies without the constructor (as bitwise copies of the
+    // original) and destroy none of them.
 
     TCW_4(__kmp_init_common, TRUE);
   }
@@ -265,6 +279,39 @@ void __kmp_common_destroy_gtid(int gtid) {
                     "complete\n",
                     gtid));
     }
+  }
+}
+
+/* Free the threadprivate copies of a root thread that is unregistering, after
+   __kmp_common_destroy_gtid has destroyed them (a copy that one of their
+   destructors made is freed without its destructor), and clear the thread's
+   slot in every cache of __kmpc_threadprivate_cached, so that the next thread
+   with this gtid gets copies of its own instead of finding this one's. A worker
+   that the runtime started frees its gtid only when the runtime ends, and the
+   caches go with it. Called with __kmp_forkjoin_lock held, just before the
+   thread is reaped, which frees th_pri_common. */
+void __kmp_common_free_gtid(int gtid) {
+  struct private_common *tn = __kmp_threads[gtid]->th.th_pri_head;
+
+  KC_TRACE(10, ("__kmp_common_free_gtid: T#%d called\n", gtid));
+  __kmp_acquire_bootstrap_lock(&__kmp_tp_cached_lock);
+  for (kmp_cached_addr_t *ptr = __kmp_threadpriv_cache_list; ptr;
+       ptr = ptr->next) {
+    // Caches that a resize replaced stay on the list, where they may still be
+    // in use; each has the capacity at which it was allocated, since its
+    // kmp_cached_addr_t follows its last slot.
+    int capacity = (int)((void **)ptr - ptr->addr);
+    if (gtid < capacity)
+      TCW_PTR(ptr->addr[gtid], NULL);
+  }
+  __kmp_release_bootstrap_lock(&__kmp_tp_cached_lock);
+
+  while (tn) {
+    struct private_common *next = tn->link;
+    if (tn->par_addr != tn->gbl_addr)
+      __kmp_free(tn->par_addr);
+    __kmp_free(tn);
+    tn = next;
   }
 }
 
@@ -599,6 +646,227 @@ static kmp_cached_addr_t *__kmp_find_cache(void *data) {
   return ptr;
 }
 
+#if KMP_TP_DL_ITERATE_PHDR
+struct kmp_image_search {
+  kmp_uintptr_t addr;
+  void *image;
+};
+
+// dl_iterate_phdr's callback: the image whose loadable segments hold the
+// address, named by the start of its lowest one.
+static int __kmp_find_image(struct dl_phdr_info *info, size_t, void *data) {
+  kmp_image_search *search = (kmp_image_search *)data;
+  kmp_uintptr_t start = ~(kmp_uintptr_t)0;
+  bool found = false;
+  for (int i = 0; i < info->dlpi_phnum; ++i) {
+    if (info->dlpi_phdr[i].p_type != PT_LOAD)
+      continue;
+    kmp_uintptr_t segment =
+        (kmp_uintptr_t)info->dlpi_addr + info->dlpi_phdr[i].p_vaddr;
+    if (segment < start)
+      start = segment;
+    if (search->addr - segment < info->dlpi_phdr[i].p_memsz)
+      found = true;
+  }
+  if (!found)
+    return 0;
+  search->image = (void *)start;
+  return 1;
+}
+#endif
+
+// The image (the executable, a shared library) that holds a compiler's pointer
+// to a cache. An image that is unloaded (dlclose, FreeLibrary) while the
+// runtime lives leaves its pointer behind, which a resize, the end of the
+// runtime and fork() must then not read or write. NULL if no image holds it
+// (code compiled at run time), or where the loader is not asked (WASI, AIX):
+// such a pointer is always written. A constructor or destructor that dlopen or
+// dlclose runs, with the loader's lock held, may wait for the runtime's locks.
+// The registration and fork() (__kmp_threadprivate_find_unloaded) ask with none
+// of them held. A resize asks with them held (the fork/join and threadprivate
+// locks), and so does the end of the runtime when it clears the pointers, after
+// the destructors that it runs, which may themselves load or unload an image.
+// So each query here waits for no dlopen or dlclose: VirtualQuery is a system
+// call; glibc's dl_iterate_phdr takes the lock that only changes to its list of
+// objects hold, not the constructors and destructors, while its dladdr waits
+// for them; macOS's dladdr does not wait.
+static void *__kmp_compiler_cache_image(void ***compiler_cache) {
+#if KMP_OS_WINDOWS
+  MEMORY_BASIC_INFORMATION info;
+  if (VirtualQuery(compiler_cache, &info, sizeof(info)) == sizeof(info) &&
+      info.State == MEM_COMMIT && info.Type == MEM_IMAGE)
+    return info.AllocationBase; // the image's HMODULE
+#elif KMP_TP_DL_ITERATE_PHDR
+  kmp_image_search search = {(kmp_uintptr_t)compiler_cache, NULL};
+  dl_iterate_phdr(__kmp_find_image, &search);
+  return search.image;
+#elif KMP_OS_DARWIN
+  Dl_info info;
+  if (dladdr(compiler_cache, &info))
+    return info.dli_fbase;
+#endif
+  return NULL;
+}
+
+// Whether a compiler's pointer may be read: the image that held it when the
+// runtime was given it (image) is still loaded at the same address, or no image
+// held it. An image unloaded at the same time, by another thread, is not seen.
+static bool __kmp_compiler_cache_loaded(void ***compiler_cache, void *image) {
+  if (!image || __kmp_compiler_cache_image(compiler_cache) == image)
+    return true;
+  KC_TRACE(50, ("__kmp_compiler_cache_loaded: skipping compiler cache %p, "
+                "whose image %p is unloaded\n",
+                compiler_cache, image));
+  return false;
+}
+
+// The compiler's pointers whose images __kmp_threadprivate_find_unloaded found
+// unloaded before fork(), ended by a NULL compiler_cache, for the fork child.
+// Replaced and freed with __kmp_initz_lock held. fork() keeps that lock from
+// the replacement until its parent and child handlers release it, so that no
+// end of the runtime frees the list before the child has it; an end of the
+// runtime frees it unread.
+typedef struct kmp_unloaded_cache {
+  void ***compiler_cache;
+  void *image;
+} kmp_unloaded_cache_t;
+static kmp_unloaded_cache_t *__kmp_unloaded_caches = NULL;
+
+// Asks the loader which of the compiler's pointers belong to unloaded images,
+// before fork() takes the runtime's locks, for the child, which then clears the
+// pointers and asks no loader (see __kmp_atfork_child). The pointers are copied
+// with __kmp_initz_lock (the end of the runtime frees the caches with it) and
+// __kmp_tp_cached_lock held, and the loader is asked with no lock held. Returns
+// with __kmp_initz_lock held, which it takes again to install the answers, for
+// fork() to keep: an end of the runtime that ran between the installation and
+// fork() would free them, and the child would then ask the loader. A pointer
+// given to the runtime after the copy is of a loaded image; an image that
+// another thread unloads, or loads again, after the question is not seen.
+void __kmp_threadprivate_find_unloaded() {
+  kmp_unloaded_cache_t *pointers;
+  int count = 0;
+  __kmp_acquire_bootstrap_lock(&__kmp_initz_lock);
+  __kmp_acquire_bootstrap_lock(&__kmp_tp_cached_lock);
+  for (kmp_cached_addr_t *ptr = __kmp_threadpriv_cache_list; ptr;
+       ptr = ptr->next) {
+    count += ptr->compiler_cache_image != NULL;
+    for (kmp_compiler_cache_t *other = ptr->other_compiler_caches; other;
+         other = other->next)
+      count += other->image != NULL;
+  }
+  // Made even if no pointer is unloaded: the list is what tells the fork child
+  // that its loader was asked (see __kmp_compiler_cache_unloaded).
+  pointers = (kmp_unloaded_cache_t *)__kmp_allocate(
+      sizeof(kmp_unloaded_cache_t) * (count + 1));
+  int i = 0;
+  for (kmp_cached_addr_t *ptr = __kmp_threadpriv_cache_list; ptr;
+       ptr = ptr->next) {
+    if (ptr->compiler_cache_image)
+      pointers[i++] = {ptr->compiler_cache, ptr->compiler_cache_image};
+    for (kmp_compiler_cache_t *other = ptr->other_compiler_caches; other;
+         other = other->next)
+      if (other->image)
+        pointers[i++] = {other->compiler_cache, other->image};
+  }
+  __kmp_release_bootstrap_lock(&__kmp_tp_cached_lock);
+  __kmp_release_bootstrap_lock(&__kmp_initz_lock);
+  int unloaded = 0;
+  for (i = 0; i < count; ++i)
+    if (!__kmp_compiler_cache_loaded(pointers[i].compiler_cache,
+                                     pointers[i].image))
+      pointers[unloaded++] = pointers[i];
+  pointers[unloaded].compiler_cache = NULL;
+  // Released by fork()'s handlers (see above).
+  __kmp_acquire_bootstrap_lock(&__kmp_initz_lock);
+  kmp_unloaded_cache_t *old = __kmp_unloaded_caches;
+  __kmp_unloaded_caches = pointers;
+  if (old)
+    __kmp_free(old);
+}
+
+// Whether a compiler's pointer, which the runtime was given with its image,
+// belongs to an unloaded image. The fork child finds it in the list that
+// __kmp_threadprivate_find_unloaded made before fork(), and asks no loader. The
+// end of the runtime, which frees any such list first, asks the loader with its
+// locks held: a destructor that the end ran may have loaded or unloaded the
+// image since any earlier question.
+static bool __kmp_compiler_cache_unloaded(void ***compiler_cache, void *image) {
+  if (!__kmp_unloaded_caches)
+    return !__kmp_compiler_cache_loaded(compiler_cache, image);
+  if (image)
+    for (kmp_unloaded_cache_t *p = __kmp_unloaded_caches; p->compiler_cache;
+         ++p)
+      if (p->compiler_cache == compiler_cache && p->image == image) {
+        KC_TRACE(50, ("__kmp_compiler_cache_unloaded: skipping compiler cache "
+                      "%p, whose image %p is unloaded\n",
+                      compiler_cache, image));
+        return true;
+      }
+  return false;
+}
+
+// Points a compiler's pointer at the resized cache. It is moved only if it
+// still points at the old one: an image loaded where an unloaded one was holds
+// other data at its address, which may be read-only.
+static void __kmp_move_compiler_cache(void ***compiler_cache, void *image,
+                                      void **old_cache, void **new_cache) {
+  if (__kmp_compiler_cache_loaded(compiler_cache, image) &&
+      TCR_PTR(*compiler_cache) == old_cache)
+    (void)KMP_COMPARE_AND_STORE_PTR(compiler_cache, old_cache, new_cache);
+}
+
+static void __kmp_clear_compiler_cache(void ***compiler_cache, void *image,
+                                       void **cache) {
+  if (!__kmp_compiler_cache_unloaded(compiler_cache, image) &&
+      TCR_PTR(*compiler_cache) == cache) {
+    KC_TRACE(50, ("__kmp_clear_compiler_cache: zeroing compiler cache %p\n",
+                  compiler_cache));
+    TCW_PTR(*compiler_cache, NULL);
+  }
+}
+
+// Clears the compiler's pointers to the cache of tp_cache_addr, of each image
+// that uses the variable, when the cache is freed (the end of the runtime) or
+// abandoned (fork()), so that the next use asks __kmpc_threadprivate_cached for
+// a new one. A pointer whose image is unloaded is skipped
+// (__kmp_compiler_cache_unloaded), and so is one that no longer points at this
+// cache (see __kmp_move_compiler_cache). Called with __kmp_initz_lock held, or
+// in the fork child.
+void __kmp_clear_compiler_caches(kmp_cached_addr_t *tp_cache_addr) {
+  void **cache = tp_cache_addr->addr;
+  __kmp_clear_compiler_cache(tp_cache_addr->compiler_cache,
+                             tp_cache_addr->compiler_cache_image, cache);
+  for (kmp_compiler_cache_t *other = tp_cache_addr->other_compiler_caches;
+       other; other = other->next)
+    __kmp_clear_compiler_cache(other->compiler_cache, other->image, cache);
+}
+
+// Records another compiler's pointer to the cache of tp_cache_addr: each image
+// (the executable, a shared library) that uses the variable has its own, which
+// a resize must move and the end of the runtime and fork() must clear. A
+// pointer that the runtime has is given again with its image: an image loaded
+// where an unloaded one was may have its pointer at the same address. Called
+// with __kmp_tp_cached_lock held.
+static void __kmp_add_compiler_cache(kmp_cached_addr_t *tp_cache_addr,
+                                     void ***cache, void *image) {
+  if (tp_cache_addr->compiler_cache == cache) {
+    tp_cache_addr->compiler_cache_image = image;
+    return;
+  }
+  for (kmp_compiler_cache_t *other = tp_cache_addr->other_compiler_caches;
+       other; other = other->next)
+    if (other->compiler_cache == cache) {
+      other->image = image;
+      return;
+    }
+  kmp_compiler_cache_t *other =
+      (kmp_compiler_cache_t *)__kmp_allocate(sizeof(kmp_compiler_cache_t));
+  other->compiler_cache = cache;
+  other->image = image;
+  other->next = tp_cache_addr->other_compiler_caches;
+  tp_cache_addr->other_compiler_caches = other;
+}
+
 /*!
  @ingroup THREADPRIVATE
  @param loc source location information
@@ -621,6 +889,9 @@ __kmpc_threadprivate_cached(ident_t *loc,
                 global_tid, *cache, data, size));
 
   if (TCR_PTR(*cache) == 0) {
+    // Found before the runtime's locks are taken, as the loader may take its
+    // own, which it holds while it runs constructors that may use OpenMP.
+    void *image = __kmp_compiler_cache_image(cache);
     __kmp_acquire_lock(&__kmp_global_lock, global_tid);
 
     if (TCR_PTR(*cache) == 0) {
@@ -646,11 +917,12 @@ __kmpc_threadprivate_cached(ident_t *loc,
         tp_cache_addr->addr = my_cache;
         tp_cache_addr->data = data;
         tp_cache_addr->compiler_cache = cache;
+        tp_cache_addr->compiler_cache_image = image;
         tp_cache_addr->next = __kmp_threadpriv_cache_list;
         __kmp_threadpriv_cache_list = tp_cache_addr;
       } else { // A cache was already created; use it
         my_cache = tp_cache_addr->addr;
-        tp_cache_addr->compiler_cache = cache;
+        __kmp_add_compiler_cache(tp_cache_addr, cache, image);
       }
       KMP_MB();
 
@@ -703,6 +975,9 @@ void __kmp_threadprivate_resize_cache(int newCapacity) {
       tp_cache_addr->addr = my_cache;
       tp_cache_addr->data = ptr->data;
       tp_cache_addr->compiler_cache = ptr->compiler_cache;
+      tp_cache_addr->compiler_cache_image = ptr->compiler_cache_image;
+      tp_cache_addr->other_compiler_caches = ptr->other_compiler_caches;
+      ptr->other_compiler_caches = NULL;
       tp_cache_addr->next = __kmp_threadpriv_cache_list;
       __kmp_threadpriv_cache_list = tp_cache_addr;
 
@@ -714,10 +989,17 @@ void __kmp_threadprivate_resize_cache(int newCapacity) {
       // can point it at the new cache with an atomic compare&swap
       // operation. (Old method will always work, but we should shift
       // to new method (commented line below) when Intel and Clang
-      // compilers use new method.)
-      (void)KMP_COMPARE_AND_STORE_PTR(tp_cache_addr->compiler_cache, old_cache,
-                                      my_cache);
+      // compilers use new method.) A pointer whose image is unloaded is
+      // skipped.
+      __kmp_move_compiler_cache(tp_cache_addr->compiler_cache,
+                                tp_cache_addr->compiler_cache_image, old_cache,
+                                my_cache);
       // TCW_PTR(*(tp_cache_addr->compiler_cache), my_cache);
+      // The same for the other images' pointers to the cache.
+      for (kmp_compiler_cache_t *other = tp_cache_addr->other_compiler_caches;
+           other; other = other->next)
+        __kmp_move_compiler_cache(other->compiler_cache, other->image,
+                                  old_cache, my_cache);
 
       // If the store doesn't happen here, the compiler's old behavior will
       // inevitably call __kmpc_threadprivate_cache with a new location for the
@@ -781,12 +1063,24 @@ void __kmpc_threadprivate_register_vec(ident_t *loc, void *data,
 void __kmp_cleanup_threadprivate_caches() {
   kmp_cached_addr_t *ptr = __kmp_threadpriv_cache_list;
 
+  // A list that fork() left is not for the end, which asks the loader itself.
+  if (__kmp_unloaded_caches) {
+    __kmp_free(__kmp_unloaded_caches);
+    __kmp_unloaded_caches = NULL;
+  }
   while (ptr) {
     void **cache = ptr->addr;
     __kmp_threadpriv_cache_list = ptr->next;
-    if (*ptr->compiler_cache)
-      *ptr->compiler_cache = NULL;
+    // The compiler's pointers to the cache, which is freed below.
+    __kmp_clear_compiler_caches(ptr);
     ptr->compiler_cache = NULL;
+    kmp_compiler_cache_t *other = ptr->other_compiler_caches;
+    while (other) {
+      kmp_compiler_cache_t *next = other->next;
+      __kmp_free(other);
+      other = next;
+    }
+    ptr->other_compiler_caches = NULL;
     ptr->data = NULL;
     ptr->addr = NULL;
     ptr->next = NULL;

@@ -1313,7 +1313,9 @@ void __kmp_disable(int *old_state) {
 }
 
 static void __kmp_atfork_prepare(void) {
-  __kmp_acquire_bootstrap_lock(&__kmp_initz_lock);
+  // Asks the loader before the runtime's locks, for the child (see
+  // __kmp_atfork_child), and returns with __kmp_initz_lock held.
+  __kmp_threadprivate_find_unloaded();
   __kmp_acquire_bootstrap_lock(&__kmp_forkjoin_lock);
 }
 
@@ -1384,13 +1386,12 @@ static void __kmp_atfork_child(void) {
                 __kmp_threadpriv_cache_list));
 
   while (__kmp_threadpriv_cache_list != NULL) {
-
-    if (*__kmp_threadpriv_cache_list->addr != NULL) {
-      KC_TRACE(50, ("__kmp_atfork_child: zeroing cache at address %p\n",
-                    &(*__kmp_threadpriv_cache_list->addr)));
-
-      *__kmp_threadpriv_cache_list->addr = NULL;
-    }
+    // The compiler's pointers to the cache, of each image that uses the
+    // variable, not the cache's first slot: the cache holds the copies of the
+    // parent's threads, which the child's new threads with their gtids would
+    // find. The caches are abandoned. A pointer whose image is unloaded is
+    // skipped, as __kmp_atfork_prepare found: the child asks no loader.
+    __kmp_clear_compiler_caches(__kmp_threadpriv_cache_list);
     __kmp_threadpriv_cache_list = __kmp_threadpriv_cache_list->next;
   }
 
