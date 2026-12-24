@@ -10399,6 +10399,20 @@ checkOpenMPLoop(OpenMPDirectiveKind DKind, Expr *CollapseLoopCountExpr,
     StrideVType =
         SemaRef.Context.getIntTypeForBitwidth(/*DestWidth=*/64, /*Signed=*/1);
   }
+  // A taskloop's bounds and stride have the types of the runtime's, VType and
+  // StrideVType, which can differ from the iteration variable's, RealVType.
+  // Convert between them explicitly, so that conversions the user did not
+  // write are not diagnosed (-Wsign-compare, -Wsign-conversion,
+  // -Wshorten-64-to-32). Expressions that have the type already are returned.
+  auto ConvertTo = [&SemaRef](Expr *E, QualType Ty) -> Expr * {
+    if (!E || SemaRef.Context.hasSameType(E->getType(), Ty))
+      return E;
+    SourceLocation Loc = E->getExprLoc();
+    return SemaRef
+        .BuildCStyleCastExpr(
+            Loc, SemaRef.Context.getTrivialTypeSourceInfo(Ty, Loc), Loc, E)
+        .get();
+  };
 
   if (!LastIteration.isUsable())
     return 0;
@@ -10449,7 +10463,7 @@ checkOpenMPLoop(OpenMPDirectiveKind DKind, Expr *CollapseLoopCountExpr,
     // Upper bound variable, initialized with last iteration number.
     VarDecl *UBDecl = buildVarDecl(SemaRef, InitLoc, VType, ".omp.ub");
     UB = buildDeclRefExpr(SemaRef, UBDecl, VType, InitLoc);
-    SemaRef.AddInitializerToDecl(UBDecl, LastIteration.get(),
+    SemaRef.AddInitializerToDecl(UBDecl, ConvertTo(LastIteration.get(), VType),
                                  /*DirectInit=*/false);
 
     // A 32-bit variable-flag where runtime returns 1 for the last iteration.
@@ -10471,11 +10485,12 @@ checkOpenMPLoop(OpenMPDirectiveKind DKind, Expr *CollapseLoopCountExpr,
 
     // Build expression: UB = min(UB, LastIteration)
     // It is necessary for CodeGen of directives with static scheduling.
-    ExprResult IsUBGreater = SemaRef.BuildBinOp(CurScope, InitLoc, BO_GT,
-                                                UB.get(), LastIteration.get());
-    ExprResult CondOp = SemaRef.ActOnConditionalOp(
-        LastIteration.get()->getExprLoc(), InitLoc, IsUBGreater.get(),
-        LastIteration.get(), UB.get());
+    Expr *LastIterationV = ConvertTo(LastIteration.get(), VType);
+    ExprResult IsUBGreater =
+        SemaRef.BuildBinOp(CurScope, InitLoc, BO_GT, UB.get(), LastIterationV);
+    ExprResult CondOp =
+        SemaRef.ActOnConditionalOp(LastIteration.get()->getExprLoc(), InitLoc,
+                                   IsUBGreater.get(), LastIterationV, UB.get());
     EUB = SemaRef.BuildBinOp(CurScope, InitLoc, BO_Assign, UB.get(),
                              CondOp.get());
     EUB = SemaRef.ActOnFinishFullExpr(EUB.get(), /*DiscardedValue=*/false);
@@ -10541,7 +10556,7 @@ checkOpenMPLoop(OpenMPDirectiveKind DKind, Expr *CollapseLoopCountExpr,
                  isOpenMPTaskLoopDirective(DKind) ||
                  isOpenMPDistributeDirective(DKind) ||
                  isOpenMPLoopTransformationDirective(DKind))
-                    ? LB.get()
+                    ? ConvertTo(LB.get(), RealVType)
                     : SemaRef.ActOnIntegerConstant(SourceLocation(), 0).get();
     Init = SemaRef.BuildBinOp(CurScope, InitLoc, BO_Assign, IV.get(), RHS);
     Init = SemaRef.ActOnFinishFullExpr(Init.get(), /*DiscardedValue=*/false);
@@ -10635,7 +10650,8 @@ checkOpenMPLoop(OpenMPDirectiveKind DKind, Expr *CollapseLoopCountExpr,
       isOpenMPDistributeDirective(DKind) ||
       isOpenMPLoopTransformationDirective(DKind)) {
     // LB + ST
-    NextLB = SemaRef.BuildBinOp(CurScope, IncLoc, BO_Add, LB.get(), ST.get());
+    NextLB = SemaRef.BuildBinOp(CurScope, IncLoc, BO_Add, LB.get(),
+                                ConvertTo(ST.get(), VType));
     if (!NextLB.isUsable())
       return 0;
     // LB = LB + ST
@@ -10646,7 +10662,8 @@ checkOpenMPLoop(OpenMPDirectiveKind DKind, Expr *CollapseLoopCountExpr,
     if (!NextLB.isUsable())
       return 0;
     // UB + ST
-    NextUB = SemaRef.BuildBinOp(CurScope, IncLoc, BO_Add, UB.get(), ST.get());
+    NextUB = SemaRef.BuildBinOp(CurScope, IncLoc, BO_Add, UB.get(),
+                                ConvertTo(ST.get(), VType));
     if (!NextUB.isUsable())
       return 0;
     // UB = UB + ST
