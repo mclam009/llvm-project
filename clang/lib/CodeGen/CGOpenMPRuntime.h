@@ -90,6 +90,41 @@ public:
   void operator()(CodeGenFunction &CGF) const;
 };
 
+/// Clang generates some functions where it meets their constructs, which can
+/// be in the body of an OpenMPIRBuilder region of the enclosing function, while
+/// the region's entries are on the OpenMPIRBuilder's finalization stack: the
+/// functions of target and task regions and of block literals. Those regions
+/// do not enclose the code of the new function: hide their entries while it is
+/// generated, or a barrier there would take them for its own and branch to the
+/// finalization of a region in another function. Does nothing without an
+/// OpenMPIRBuilder.
+class NestedFunctionFinalizationStackRAII {
+  llvm::OpenMPIRBuilder *OMPBuilder;
+  decltype(llvm::OpenMPIRBuilder::FinalizationStack) EnclosingStack;
+
+  // FinalizationInfo is not assignable: move the entries one by one.
+  static void moveEntries(decltype(EnclosingStack) &From,
+                          decltype(EnclosingStack) &To) {
+    for (llvm::OpenMPIRBuilder::FinalizationInfo &FI : From)
+      To.push_back(std::move(FI));
+    From.clear();
+  }
+
+public:
+  explicit NestedFunctionFinalizationStackRAII(llvm::OpenMPIRBuilder *Builder)
+      : OMPBuilder(Builder) {
+    if (OMPBuilder)
+      moveEntries(OMPBuilder->FinalizationStack, EnclosingStack);
+  }
+  ~NestedFunctionFinalizationStackRAII() {
+    if (!OMPBuilder)
+      return;
+    assert(OMPBuilder->FinalizationStack.empty() &&
+           "Unbalanced finalization stack in a nested function");
+    moveEntries(EnclosingStack, OMPBuilder->FinalizationStack);
+  }
+};
+
 struct OMPTaskDataTy final {
   SmallVector<const Expr *, 4> PrivateVars;
   SmallVector<const Expr *, 4> PrivateCopies;

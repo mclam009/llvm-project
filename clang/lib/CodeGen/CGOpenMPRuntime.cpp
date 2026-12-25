@@ -1328,6 +1328,7 @@ llvm::Function *CGOpenMPRuntime::emitTaskOutlinedFunction(
   else if (const auto *TD = dyn_cast<OMPParallelMasterTaskLoopDirective>(&D))
     HasCancel = TD->hasCancel();
 
+  NestedFunctionFinalizationStackRAII HideEnclosingRegions(&OMPBuilder);
   CodeGenFunction CGF(CGM, true);
   CGOpenMPTaskOutlinedRegionInfo CGInfo(*CS, ThreadIDVar, CodeGen,
                                         InnermostKind, HasCancel, Action);
@@ -6402,6 +6403,7 @@ void CGOpenMPRuntime::emitTargetOutlinedFunctionHelper(
   llvm::TargetRegionEntryInfo EntryInfo =
       getEntryInfoFromPresumedLoc(CGM, OMPBuilder, D.getBeginLoc(), ParentName);
 
+  NestedFunctionFinalizationStackRAII HideEnclosingRegions(&OMPBuilder);
   CodeGenFunction CGF(CGM, true);
   llvm::OpenMPIRBuilder::FunctionGenCallback &&GenerateOutlinedFunction =
       [&CGF, &D, &CodeGen, this](StringRef EntryFnName) {

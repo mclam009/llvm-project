@@ -15,6 +15,7 @@
 #include "CGDebugInfo.h"
 #include "CGObjCRuntime.h"
 #include "CGOpenCLRuntime.h"
+#include "CGOpenMPRuntime.h"
 #include "CodeGenFunction.h"
 #include "CodeGenModule.h"
 #include "CodeGenPGO.h"
@@ -1456,6 +1457,10 @@ llvm::Function *CodeGenFunction::GenerateBlockFunction(
     GlobalDecl GD, const CGBlockInfo &blockInfo, const DeclMapTy &ldm,
     bool IsLambdaConversionToBlock, bool BuildGlobalBlock) {
   const BlockDecl *blockDecl = blockInfo.getBlockDecl();
+
+  // The block literal can be in the body of an OpenMPIRBuilder region.
+  NestedFunctionFinalizationStackRAII HideEnclosingRegions(
+      getLangOpts().OpenMP ? &CGM.getOpenMPRuntime().getOMPBuilder() : nullptr);
 
   CurGD = GD;
 
