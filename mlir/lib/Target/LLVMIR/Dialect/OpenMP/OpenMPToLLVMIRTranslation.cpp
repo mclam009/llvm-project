@@ -2006,11 +2006,20 @@ static LogicalResult copyFirstPrivateVars(
   }
 
   if (insertBarrier && !opIsInSingleThread(op)) {
+    // A parallel region's own barrier comes before its reductions are
+    // initialized, and the region's exit cleans them up, so no thread leaves
+    // the region there (as at the region's exit barrier). Every thread reaches
+    // it before any of them can cancel the region.
+    bool checkCancelFlag = !isa<omp::ParallelOp>(op);
     llvm::OpenMPIRBuilder *ompBuilder = moduleTranslation.getOpenMPBuilder();
     llvm::OpenMPIRBuilder::InsertPointOrErrorTy res =
-        ompBuilder->createBarrier(builder.saveIP(), llvm::omp::OMPD_barrier);
+        ompBuilder->createBarrier(builder.saveIP(), llvm::omp::OMPD_barrier,
+                                  /*ForceSimpleCall=*/false, checkCancelFlag);
     if (failed(handleError(res, *op)))
       return failure();
+    // In a cancellable parallel region the barrier is a cancellation point,
+    // whose check ends the block: go on at the point after the check.
+    builder.restoreIP(*res);
   }
 
   return success();
@@ -4554,10 +4563,23 @@ convertOmpWsloop(Operation &opInst, llvm::IRBuilderBase &builder,
           .failed())
     return failure();
 
-  if (failed(copyFirstPrivateVars(
-          wsloopOp, builder, moduleTranslation, privateVarsInfo.mlirVars,
-          privateVarsInfo.llvmVars, privateVarsInfo.privatizers,
-          wsloopOp.getPrivateNeedsBarrier())))
+  // In a cancellable parallel region the barrier after the firstprivate copies
+  // is a cancellation point of the region: a thread that leaves from it frees
+  // the private copies on the way out.
+  bool copyCancelCleanup =
+      wsloopOp.getPrivateNeedsBarrier() &&
+      privateVarsNeedCleanup(opInst, privateVarsInfo) &&
+      pushParallelCancelCleanupCB(builder, *ompBuilder, [&]() {
+        return cleanupPrivateVars(wsloopOp, builder, moduleTranslation,
+                                  wsloopOp.getLoc(), privateVarsInfo);
+      });
+  LogicalResult copied = copyFirstPrivateVars(
+      wsloopOp, builder, moduleTranslation, privateVarsInfo.mlirVars,
+      privateVarsInfo.llvmVars, privateVarsInfo.privatizers,
+      wsloopOp.getPrivateNeedsBarrier());
+  if (copyCancelCleanup)
+    ompBuilder->popFinalizationCB();
+  if (failed(copied))
     return failure();
 
   assert(afterAllocas.get()->getSinglePredecessor());
