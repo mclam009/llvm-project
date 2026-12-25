@@ -482,7 +482,13 @@ static void __kmp_dist_barrier_release(
       tid = __kmp_tid_from_gtid(gtid);
       team = this_thr->th.th_team;
       KMP_DEBUG_ASSERT(tid >= 0);
-      KMP_DEBUG_ASSERT(team);
+      // The primary thread may also have freed the team since the check above:
+      // it sets th_used_in_team from 1 to 2, then clears th_team
+      // (__kmp_free_team, __kmp_free_thread). The thread is then in no team,
+      // so go back and wait on its own location. A team read before th_team
+      // was cleared keeps its barrier until the thread has stored 0 there.
+      if (team == NULL)
+        continue;
       b = team->t.b;
       my_current_iter = b->iter[tid].iter;
       next_go = my_current_iter + distributedBarrier::MAX_ITERS;
