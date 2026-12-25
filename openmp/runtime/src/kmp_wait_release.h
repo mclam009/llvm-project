@@ -1080,8 +1080,14 @@ public:
   }
   bool done_check() override { return done_check_val(*get()); }
   bool notdone_check() override {
-    // Calculate flag_switch
-    if (this_thr->th.th_bar[bt].bb.wait_flag == KMP_BARRIER_SWITCH_TO_OWN_FLAG)
+    // Calculate flag_switch. __kmp_free_thread tells a thread that waits on
+    // its parent's flag to switch, and clears its barrier team. A thread that
+    // began to wait there after __kmp_free_thread looked at its wait_flag is
+    // not told, so a cleared team switches it too: in the pool, it is
+    // released on its own b_go flag.
+    if (this_thr->th.th_bar[bt].bb.wait_flag ==
+            KMP_BARRIER_SWITCH_TO_OWN_FLAG ||
+        this_thr->th.th_bar[bt].bb.team == NULL)
       flag_switch = true;
     if (byteref(get(), offset) != 1 && !flag_switch)
       return true;

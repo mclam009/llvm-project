@@ -1608,8 +1608,12 @@ static void __kmp_hierarchical_barrier_release(
                            thr_bar->offset + 1, bt,
                            this_thr USE_ITT_BUILD_ARG(itt_sync_obj));
       flag.wait(this_thr, TRUE);
-      if (thr_bar->wait_flag ==
-          KMP_BARRIER_SWITCHING) { // Thread was switched to own b_go
+      // A thread that switched when it saw its team cleared can see
+      // __kmp_free_thread's KMP_BARRIER_SWITCH_TO_OWN_FLAG land after its own
+      // KMP_BARRIER_SWITCHING. Only a thread released on its parent's flag
+      // still has KMP_BARRIER_PARENT_FLAG.
+      if (thr_bar->wait_flag !=
+          KMP_BARRIER_PARENT_FLAG) { // Thread was switched to own b_go
         TCW_8(thr_bar->b_go,
               KMP_INIT_BARRIER_STATE); // Reset my b_go flag for next time
       } else { // Reset my bits on parent's b_go flag

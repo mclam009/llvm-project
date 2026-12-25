@@ -1050,7 +1050,10 @@ static void __kmp_fork_team_threads(kmp_root_t *root, kmp_team_t *team,
         kmp_balign_t *balign = team->t.t_threads[i]->th.th_bar;
         for (b = 0; b < bs_last_barrier; ++b) {
           balign[b].bb.b_arrived = team->t.t_bar[b].b_arrived;
-          KMP_DEBUG_ASSERT(balign[b].bb.wait_flag != KMP_BARRIER_PARENT_FLAG);
+          // As in __kmp_allocate_thread: a thread from the pool can still wait
+          // on its parent's flag if its barrier team is cleared.
+          KMP_DEBUG_ASSERT(balign[b].bb.wait_flag != KMP_BARRIER_PARENT_FLAG ||
+                           balign[b].bb.team == NULL);
 #if USE_DEBUGGER
           balign[b].bb.b_worker_arrived = team->t.t_bar[b].b_team_arrived;
 #endif
@@ -2629,7 +2632,12 @@ void __kmp_join_call(ident_t *loc, int gtid
         kmp_balign_t *balign = other_threads[i]->th.th_bar;
         for (int b = 0; b < bs_last_barrier; ++b) {
           balign[b].bb.b_arrived = team->t.t_bar[b].b_arrived;
-          KMP_DEBUG_ASSERT(balign[b].bb.wait_flag != KMP_BARRIER_PARENT_FLAG);
+          // As in __kmp_allocate_thread, accept a thread whose barrier team is
+          // cleared, which switches to its own flag. A thread left out of the
+          // region that waits on its parent's flag with its team set does not
+          // switch, and the next region with all the threads hangs.
+          KMP_DEBUG_ASSERT(balign[b].bb.wait_flag != KMP_BARRIER_PARENT_FLAG ||
+                           balign[b].bb.team == NULL);
 #if USE_DEBUGGER
           balign[b].bb.b_worker_arrived = team->t.t_bar[b].b_team_arrived;
 #endif
@@ -4490,11 +4498,14 @@ kmp_info_t *__kmp_allocate_thread(kmp_root_t *root, kmp_team_t *team,
 
 #if KMP_DEBUG
     // If thread entered pool via __kmp_free_thread, wait_flag should !=
-    // KMP_BARRIER_PARENT_FLAG.
+    // KMP_BARRIER_PARENT_FLAG, unless the thread began its on-core wait after
+    // __kmp_free_thread looked at its wait_flag. Its barrier team is cleared
+    // then, so it switches to its own b_go flag at its next check.
     int b;
     kmp_balign_t *balign = new_thr->th.th_bar;
     for (b = 0; b < bs_last_barrier; ++b)
-      KMP_DEBUG_ASSERT(balign[b].bb.wait_flag != KMP_BARRIER_PARENT_FLAG);
+      KMP_DEBUG_ASSERT(balign[b].bb.wait_flag != KMP_BARRIER_PARENT_FLAG ||
+                       balign[b].bb.team == NULL);
 #endif
 
     KF_TRACE(10, ("__kmp_allocate_thread: T#%d using thread %p T#%d\n",
@@ -5405,8 +5416,11 @@ kmp_team_t *__kmp_allocate_team(kmp_root_t *root, int new_nproc, int max_nproc,
             kmp_balign_t *balign = new_worker->th.th_bar;
             for (b = 0; b < bs_last_barrier; ++b) {
               balign[b].bb.b_arrived = team->t.t_bar[b].b_arrived;
+              // As in __kmp_allocate_thread: a thread from the pool can still
+              // wait on its parent's flag if its barrier team is cleared.
               KMP_DEBUG_ASSERT(balign[b].bb.wait_flag !=
-                               KMP_BARRIER_PARENT_FLAG);
+                                   KMP_BARRIER_PARENT_FLAG ||
+                               balign[b].bb.team == NULL);
 #if USE_DEBUGGER
               balign[b].bb.b_worker_arrived = team->t.t_bar[b].b_team_arrived;
 #endif
@@ -5475,7 +5489,10 @@ kmp_team_t *__kmp_allocate_team(kmp_root_t *root, int new_nproc, int max_nproc,
         kmp_balign_t *balign = thr->th.th_bar;
         for (b = 0; b < bs_last_barrier; ++b) {
           balign[b].bb.b_arrived = team->t.t_bar[b].b_arrived;
-          KMP_DEBUG_ASSERT(balign[b].bb.wait_flag != KMP_BARRIER_PARENT_FLAG);
+          // As in __kmp_allocate_thread: a thread whose barrier team is
+          // cleared can still wait on its parent's flag.
+          KMP_DEBUG_ASSERT(balign[b].bb.wait_flag != KMP_BARRIER_PARENT_FLAG ||
+                           balign[b].bb.team == NULL);
 #if USE_DEBUGGER
           balign[b].bb.b_worker_arrived = team->t.t_bar[b].b_team_arrived;
 #endif
@@ -5772,6 +5789,13 @@ void __kmp_free_team(kmp_root_t *root, kmp_team_t *team, kmp_info_t *master) {
       }
       __kmp_free_thread(team->t.t_threads[f]);
     }
+    // The workers now wait on their own b_go flags (__kmp_free_thread). Have
+    // the primary thread set up its hierarchical fork barrier data again, so
+    // that its next fork releases them there. That team can be this one, from
+    // the team pool: the primary would see no change of team then, and would
+    // release the leaf children it had before on its own b_go flag (the
+    // on-core barrier), where none of them waits.
+    team->t.t_threads[0]->th.th_bar[bs_forkjoin_barrier].bb.team = NULL;
 
     if (__kmp_barrier_gather_pattern[bs_forkjoin_barrier] == bp_dist_bar) {
       if (team->t.b) {
