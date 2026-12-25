@@ -7944,10 +7944,11 @@ void CodeGenFunction::EmitOMPCancelDirective(const OMPCancelDirective &S) {
     if (S.getCancelRegion() == OMPD_parallel ||
         S.getCancelRegion() == OMPD_sections ||
         S.getCancelRegion() == OMPD_section) {
+      // createCancel branches on the condition, which must be an i1; in C it
+      // has type int.
       llvm::Value *IfCondition = nullptr;
       if (IfCond)
-        IfCondition = EmitScalarExpr(IfCond,
-                                     /*IgnoreResultAssign=*/true);
+        IfCondition = EvaluateExprAsBool(IfCond);
       llvm::OpenMPIRBuilder::InsertPointTy AfterIP = cantFail(
           OMPBuilder.createCancel(Builder, IfCondition, S.getCancelRegion()));
       return Builder.restoreIP(AfterIP);
