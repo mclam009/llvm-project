@@ -1278,6 +1278,9 @@ kmp_task_t *__kmp_task_alloc(ident_t *loc_ref, kmp_int32 gtid,
                 gtid));
       __kmp_task_team_setup(thread, team);
       thread->th.th_task_team = team->t.t_task_team[thread->th.th_task_state];
+#if KMP_DEBUG
+      __kmp_task_team_taken(thread);
+#endif
     }
     kmp_task_team_t *task_team = thread->th.th_task_team;
 
@@ -3831,6 +3834,9 @@ static kmp_task_team_t *__kmp_allocate_task_team(kmp_info_t *thread,
 void __kmp_free_task_team(kmp_info_t *thread, kmp_task_team_t *task_team) {
   KA_TRACE(20, ("__kmp_free_task_team: T#%d task_team = %p\n",
                 thread ? __kmp_gtid_from_thread(thread) : -1, task_team));
+#if KMP_DEBUG
+  KMP_ATOMIC_INC_RLX(&task_team->tt.tt_free_count);
+#endif
 
   // Put task team back on free list
   __kmp_acquire_bootstrap_lock(&__kmp_task_team_lock);
@@ -4067,6 +4073,9 @@ void __kmp_task_team_sync(kmp_info_t *this_thr, kmp_team_t *team) {
   // the current thread.
   TCW_PTR(this_thr->th.th_task_team,
           team->t.t_task_team[this_thr->th.th_task_state]);
+#if KMP_DEBUG
+  __kmp_task_team_taken(this_thr);
+#endif
   KA_TRACE(20,
            ("__kmp_task_team_sync: Thread T#%d task team switched to task_team "
             "%p from Team #%d (parity=%d)\n",

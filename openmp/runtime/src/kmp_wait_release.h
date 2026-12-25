@@ -373,13 +373,24 @@ static void __ompt_implicit_task_end(kmp_info_t *this_thr,
 // KMP_MFENCE is empty on KNC) pairs with the one at each of those wakeups:
 // one of the two threads sees the other's store. (The mwait template,
 // whose wait ends when the flag's cache line is written, does not call this.)
+// A thread that sleeps because its task team has found no tasks does not look
+// at the task team again before it wakes, so it is safe to reap while it
+// sleeps: __kmp_free_team need not wake it, and the wait loop looks at
+// th_task_team again after a fence when it wakes. A thread that is safe to
+// reap when it comes here is not while it looks, and the same fence pairs
+// with the one in __kmp_free_team (see __kmp_wait_template).
 static inline bool __kmp_tasks_found_before_sleep(kmp_info_t *th) {
   if (__kmp_tasking_mode == tskm_immediate_exec)
     return false;
+  if (KMP_ATOMIC_LD_RLX(&th->th.th_reap_state) == KMP_SAFE_TO_REAP)
+    KMP_ATOMIC_ST_RLX(&th->th.th_reap_state, KMP_NOT_SAFE_TO_REAP);
   std::atomic_thread_fence(std::memory_order_seq_cst);
   kmp_task_team_t *task_team = th->th.th_task_team;
-  if (task_team == NULL || !TCR_4(task_team->tt.tt_found_tasks))
+  KMP_DEBUG_ASSERT(__kmp_task_team_not_freed(th, task_team));
+  if (task_team == NULL || !TCR_4(task_team->tt.tt_found_tasks)) {
+    KMP_ATOMIC_ST_REL(&th->th.th_reap_state, KMP_SAFE_TO_REAP);
     return false;
+  }
   if (!__kmp_wpolicy_passive)
     return true;
   // tt_found_tasks is set after tt_threads_data, which it guards. KMP_MB is
@@ -565,10 +576,36 @@ final_spin=FALSE)
 
   KMP_MB();
 
+  // Whether a pass of this wait has found th_task_team NULL, or cleared it.
+  bool no_task_team = false;
+  // Whether a pass of this wait has stored KMP_SAFE_TO_REAP and still has a
+  // task team, so that the next pass must fence before it looks at it.
+  bool fence_before_look = false;
+
   // Main wait spin loop
   while (flag->notdone_check()) {
     kmp_task_team_t *task_team = NULL;
+    // Whether this pass has published KMP_SAFE_TO_REAP. The thread must not
+    // look at the task team after that: __kmp_free_team may then free it, and
+    // another team reuse it.
+    bool reapable = false;
     if (__kmp_tasking_mode != tskm_immediate_exec) {
+      // A thread that is safe to reap is not while it looks at its task team.
+      // The fence pairs with the one in __kmp_free_team, which clears
+      // th_task_team before it waits for the thread to be safe to reap: this
+      // thread sees th_task_team cleared, or __kmp_free_team sees that the
+      // thread is no longer safe to reap and waits. It fences even if another
+      // thread has stored to th_reap_state since (__kmp_free_thread, or
+      // __kmp_initialize_info as a team takes the thread from the pool): that
+      // store follows __kmp_free_team's fence. A thread that has found
+      // th_task_team cleared in this wait does not look at a task team again
+      // here: only the thread itself sets th_task_team.
+      if (!no_task_team && fence_before_look) {
+        if (KMP_ATOMIC_LD_RLX(&this_thr->th.th_reap_state) == KMP_SAFE_TO_REAP)
+          KMP_ATOMIC_ST_RLX(&this_thr->th.th_reap_state, KMP_NOT_SAFE_TO_REAP);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        fence_before_look = false;
+      }
       task_team = this_thr->th.th_task_team;
       /* If the thread's task team pointer is NULL, it means one of 3 things:
          1) A newly-created thread is first being released by
@@ -578,13 +615,21 @@ final_spin=FALSE)
          serialized region (perhaps the outer one), or else tasking was manually
          disabled (KMP_TASKING=0).  */
       if (task_team != NULL) {
+        KMP_DEBUG_ASSERT(__kmp_task_team_not_freed(this_thr, task_team));
         if (TCR_SYNC_4(task_team->tt.tt_active)) {
           if (KMP_TASKING_ENABLED(task_team)) {
             flag->execute_tasks(
                 this_thr, th_gtid, final_spin,
                 &tasks_completed USE_ITT_BUILD_ARG(itt_sync_obj), 0);
-          } else
+          } else if (final_spin) {
+            // The task team has found no tasks, and this pass does not look
+            // at it again: the thread is safe to reap until the next pass, so
+            // that __kmp_free_team need not wait for it to run again. (A wait
+            // in the gather of a barrier ends before its team can be freed.)
             KMP_ATOMIC_ST_REL(&this_thr->th.th_reap_state, KMP_SAFE_TO_REAP);
+            reapable = true;
+            fence_before_look = true;
+          }
         } else {
           KMP_DEBUG_ASSERT(!KMP_MASTER_TID(this_thr->th.th_info.ds.ds_tid));
 #if OMPT_SUPPORT
@@ -594,9 +639,13 @@ final_spin=FALSE)
 #endif
           this_thr->th.th_task_team = NULL;
           KMP_ATOMIC_ST_REL(&this_thr->th.th_reap_state, KMP_SAFE_TO_REAP);
+          reapable = true;
+          no_task_team = true;
         }
       } else {
         KMP_ATOMIC_ST_REL(&this_thr->th.th_reap_state, KMP_SAFE_TO_REAP);
+        reapable = true;
+        no_task_team = true;
       } // if
     } // if
 
@@ -669,7 +718,9 @@ final_spin=FALSE)
       continue;
 
     // Don't suspend if there is a likelihood of new tasks being spawned.
-    if (task_team != NULL && TCR_4(task_team->tt.tt_found_tasks) &&
+    KMP_DEBUG_ASSERT(reapable ||
+                     __kmp_task_team_not_freed(this_thr, task_team));
+    if (task_team != NULL && !reapable && TCR_4(task_team->tt.tt_found_tasks) &&
         !__kmp_wpolicy_passive)
       continue;
 
@@ -710,10 +761,14 @@ final_spin=FALSE)
       if (__kmp_global.g.g_abort)
         __kmp_abort_thread();
       break;
-    } else if (__kmp_tasking_mode != tskm_immediate_exec &&
-               KMP_ATOMIC_LD_RLX(&this_thr->th.th_reap_state) ==
-                   KMP_SAFE_TO_REAP) {
-      KMP_ATOMIC_ST_RLX(&this_thr->th.th_reap_state, KMP_NOT_SAFE_TO_REAP);
+    } else if (__kmp_tasking_mode != tskm_immediate_exec) {
+      // Not safe to reap after a sleep, also if the wait ends here. The thread
+      // may have been safe to reap while it slept, also if another thread has
+      // stored to th_reap_state since, so it fences as at the start of a pass.
+      if (KMP_ATOMIC_LD_RLX(&this_thr->th.th_reap_state) == KMP_SAFE_TO_REAP)
+        KMP_ATOMIC_ST_RLX(&this_thr->th.th_reap_state, KMP_NOT_SAFE_TO_REAP);
+      std::atomic_thread_fence(std::memory_order_seq_cst);
+      fence_before_look = false;
     }
     // TODO: If thread is done with work and times out, disband/free
   }

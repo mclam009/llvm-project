@@ -301,14 +301,17 @@ static void __kmp_dist_barrier_gather(
       if (__kmp_tasking_mode != tskm_immediate_exec) {
         kmp_task_team_t *task_team = this_thr->th.th_task_team;
         if (task_team != NULL) {
+          // Not safe to reap while the thread has a task team, which it looks
+          // at again in the next pass with no fence before (unlike
+          // __kmp_wait_template): a group leader can still wait for the other
+          // group leaders below when the primary thread frees the team.
           if (TCR_SYNC_4(task_team->tt.tt_active)) {
             if (KMP_TASKING_ENABLED(task_team)) {
               int tasks_completed = FALSE;
               __kmp_atomic_execute_tasks_64(
                   this_thr, gtid, (kmp_atomic_flag_64<> *)NULL, FALSE,
                   &tasks_completed USE_ITT_BUILD_ARG(itt_sync_obj), 0);
-            } else
-              KMP_ATOMIC_ST_REL(&this_thr->th.th_reap_state, KMP_SAFE_TO_REAP);
+            }
           }
         } else {
           KMP_ATOMIC_ST_REL(&this_thr->th.th_reap_state, KMP_SAFE_TO_REAP);
@@ -357,14 +360,14 @@ static void __kmp_dist_barrier_gather(
       if (__kmp_tasking_mode != tskm_immediate_exec) {
         kmp_task_team_t *task_team = this_thr->th.th_task_team;
         if (task_team != NULL) {
+          // Not safe to reap while the thread has a task team (see above).
           if (TCR_SYNC_4(task_team->tt.tt_active)) {
             if (KMP_TASKING_ENABLED(task_team)) {
               int tasks_completed = FALSE;
               __kmp_atomic_execute_tasks_64(
                   this_thr, gtid, (kmp_atomic_flag_64<> *)NULL, FALSE,
                   &tasks_completed USE_ITT_BUILD_ARG(itt_sync_obj), 0);
-            } else
-              KMP_ATOMIC_ST_REL(&this_thr->th.th_reap_state, KMP_SAFE_TO_REAP);
+            }
           }
         } else {
           KMP_ATOMIC_ST_REL(&this_thr->th.th_reap_state, KMP_SAFE_TO_REAP);
@@ -2334,6 +2337,15 @@ void __kmp_join_barrier(int gtid) {
   if (__itt_sync_create_ptr || KMP_ITT_DEBUG)
     __kmp_itt_barrier_starting(gtid, itt_sync_obj);
 #endif /* USE_ITT_BUILD */
+
+  // After the join, __kmp_free_team frees the task teams once each worker is
+  // safe to reap. A KMP_SAFE_TO_REAP from before, such as one that a thread
+  // from the pool stored while it waited to join the team, no longer holds.
+  // The arrival below publishes this store, and the wait for the release
+  // stores KMP_SAFE_TO_REAP again whenever the thread is done looking at its
+  // task team (__kmp_wait_template).
+  if (__kmp_tasking_mode != tskm_immediate_exec)
+    KMP_ATOMIC_ST_RLX(&this_thr->th.th_reap_state, KMP_NOT_SAFE_TO_REAP);
 
   switch (__kmp_barrier_gather_pattern[bs_forkjoin_barrier]) {
   case bp_dist_bar: {

@@ -5684,6 +5684,22 @@ void __kmp_free_team(kmp_root_t *root, kmp_team_t *team, kmp_info_t *master) {
   if (!use_hot_team) {
     if (__kmp_tasking_mode != tskm_immediate_exec) {
       // Wait for threads to reach reapable state
+      // First clear th_task_team of each worker whose task team found no
+      // tasks. Such a task team stays active, and a worker that waits at the
+      // fork barrier, spinning or asleep, is safe to reap between its looks at
+      // it, each of which follows a fence (__kmp_wait_template). That fence
+      // pairs with this one: the worker sees th_task_team cleared and leaves
+      // the task team, or the loop below sees that it is not safe to reap and
+      // waits. A task team that found tasks is inactive after the join, and
+      // its workers leave it by themselves.
+      for (f = 1; f < team->t.t_nproc; ++f) {
+        KMP_DEBUG_ASSERT(team->t.t_threads[f]);
+        kmp_info_t *th = team->t.t_threads[f];
+        kmp_task_team_t *task_team = th->th.th_task_team;
+        if (task_team != NULL && !KMP_TASKING_ENABLED(task_team))
+          TCW_PTR(th->th.th_task_team, NULL);
+      }
+      std::atomic_thread_fence(std::memory_order_seq_cst);
       for (f = 1; f < team->t.t_nproc; ++f) {
         KMP_DEBUG_ASSERT(team->t.t_threads[f]);
         kmp_info_t *th = team->t.t_threads[f];
@@ -6394,9 +6410,11 @@ static void __kmp_internal_end(bool keep_tool) {
       // Get the next thread from the pool.
       kmp_info_t *thread = CCAST(kmp_info_t *, __kmp_thread_pool);
       __kmp_thread_pool = thread->th.th_next_pool;
-      // Reap it.
-      KMP_DEBUG_ASSERT(KMP_ATOMIC_LD_RLX(&thread->th.th_reap_state) ==
-                       KMP_SAFE_TO_REAP);
+      // Reap it. A thread of the pool has no task team. Its th_reap_state
+      // does not tell: it is not safe to reap for a moment while it looks at
+      // th_task_team, and after a sleep, also if its wait then ends
+      // (__kmp_wait_template).
+      KMP_DEBUG_ASSERT(TCR_PTR(thread->th.th_task_team) == NULL);
       thread->th.th_next_pool = NULL;
       thread->th.th_in_pool = FALSE;
       __kmp_reap_thread(thread, 0);

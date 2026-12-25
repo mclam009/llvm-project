@@ -2857,6 +2857,10 @@ typedef struct kmp_base_task_team {
   kmp_task_pri_t *tt_task_pri_list;
 
   kmp_task_team_t *tt_next; /* For linking the task team free list */
+#if KMP_DEBUG
+  // How many times the task team has been freed (__kmp_task_team_not_freed).
+  std::atomic<kmp_uint32> tt_free_count;
+#endif
   kmp_thread_data_t
       *tt_threads_data; /* Array of per-thread structures for task team */
   /* Data survives task team deallocation */
@@ -3039,6 +3043,12 @@ typedef struct KMP_ALIGN_CACHE kmp_base_info {
   // to run, and __kmp_free_team loads it with acquire before it frees the task
   // teams.
   std::atomic<kmp_uint32> th_reap_state;
+#if KMP_DEBUG
+  // The task team that the thread last took from a team, and its
+  // tt_free_count then (__kmp_task_team_taken).
+  kmp_task_team_t *th_task_team_taken;
+  kmp_uint32 th_task_team_free_count;
+#endif
 
   /* More stuff for keeping track of active/sleeping threads (this part is
      written by the worker thread) */
@@ -4161,6 +4171,29 @@ extern void __kmp_tasking_barrier(kmp_team_t *team, kmp_info_t *thread,
       thr->th.th_task_team == team->t.t_task_team[thr->th.th_task_state])
 #else
 #define KMP_DEBUG_ASSERT_TASKTEAM_INVARIANT(team, thr) /* Nothing */
+#endif
+
+#if KMP_DEBUG
+// Records the task team that the thread has just taken from a team into
+// th_task_team, for __kmp_task_team_not_freed.
+static inline void __kmp_task_team_taken(kmp_info_t *thr) {
+  kmp_task_team_t *task_team = thr->th.th_task_team;
+  thr->th.th_task_team_taken = task_team;
+  if (task_team != NULL)
+    thr->th.th_task_team_free_count =
+        KMP_ATOMIC_LD_RLX(&task_team->tt.tt_free_count);
+}
+
+// A thread must not look at a task team once __kmp_free_task_team has freed
+// it: another team may take it from the free list. Whether the thread may look
+// at task_team as far as that can be checked: not if it is the task team that
+// the thread took last and has been freed since.
+static inline bool __kmp_task_team_not_freed(kmp_info_t *thr,
+                                             kmp_task_team_t *task_team) {
+  return task_team == NULL || task_team != thr->th.th_task_team_taken ||
+         KMP_ATOMIC_LD_RLX(&task_team->tt.tt_free_count) ==
+             thr->th.th_task_team_free_count;
+}
 #endif
 
 extern int __kmp_is_address_mapped(void *addr);
