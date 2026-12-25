@@ -1474,10 +1474,7 @@ void CodeGenFunction::EmitOMPLastprivateClauseFinal(
                      [](const OMPLastprivateClause *C) {
                        return C->getKind() == OMPC_LASTPRIVATE_conditional;
                      })) {
-      CGM.getOpenMPRuntime().emitBarrierCall(*this, D.getBeginLoc(),
-                                             OMPD_unknown,
-                                             /*EmitChecks=*/false,
-                                             /*ForceSimpleCall=*/true);
+      CGM.getOpenMPRuntime().emitWorksharingCopyBarrier(*this, D.getBeginLoc());
     }
     ThenBB = createBasicBlock(".omp.lastprivate.then");
     DoneBB = createBasicBlock(".omp.lastprivate.done");
@@ -3918,9 +3915,8 @@ bool CodeGenFunction::EmitOMPWorksharingLoop(
         // Emit implicit barrier to synchronize threads and avoid data races on
         // initialization of firstprivate variables and post-update of
         // lastprivate variables.
-        CGM.getOpenMPRuntime().emitBarrierCall(
-            *this, S.getBeginLoc(), OMPD_unknown, /*EmitChecks=*/false,
-            /*ForceSimpleCall=*/true);
+        CGM.getOpenMPRuntime().emitWorksharingCopyBarrier(*this,
+                                                          S.getBeginLoc());
       }
       EmitOMPPrivateClause(S, LoopScope);
       CGOpenMPRuntime::LastprivateConditionalRAII LPCRegion(
@@ -4657,9 +4653,8 @@ void CodeGenFunction::EmitSections(const OMPExecutableDirective &S) {
       // Emit implicit barrier to synchronize threads and avoid data races on
       // initialization of firstprivate variables and post-update of lastprivate
       // variables.
-      CGF.CGM.getOpenMPRuntime().emitBarrierCall(
-          CGF, S.getBeginLoc(), OMPD_unknown, /*EmitChecks=*/false,
-          /*ForceSimpleCall=*/true);
+      CGF.CGM.getOpenMPRuntime().emitWorksharingCopyBarrier(CGF,
+                                                            S.getBeginLoc());
     }
     CGF.EmitOMPPrivateClause(S, LoopScope);
     CGOpenMPRuntime::LastprivateConditionalRAII LPCRegion(CGF, S, IV);

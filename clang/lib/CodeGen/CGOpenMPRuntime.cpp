@@ -2466,6 +2466,25 @@ void CGOpenMPRuntime::getDefaultScheduleAndChunk(
   }
 }
 
+/// A barrier is a cancellation point of the innermost enclosing parallel
+/// region. Taskgroup, target data and scope constructs can enclose a barrier,
+/// but a barrier does not see the cancellation of a taskgroup: look past their
+/// inlined regions to the region that encloses them.
+static CGOpenMPRegionInfo *
+getBarrierRegionInfo(CodeGenFunction::CGCapturedStmtInfo *Info) {
+  auto *OMPRegionInfo = dyn_cast_or_null<CGOpenMPRegionInfo>(Info);
+  while (auto *InlinedInfo =
+             dyn_cast_or_null<CGOpenMPInlinedRegionInfo>(OMPRegionInfo)) {
+    if (InlinedInfo->getDirectiveKind() != OMPD_taskgroup &&
+        InlinedInfo->getDirectiveKind() != OMPD_target_data &&
+        InlinedInfo->getDirectiveKind() != OMPD_scope)
+      break;
+    OMPRegionInfo =
+        dyn_cast_or_null<CGOpenMPRegionInfo>(InlinedInfo->getOldCSI());
+  }
+  return OMPRegionInfo;
+}
+
 void CGOpenMPRuntime::emitBarrierCall(CodeGenFunction &CGF, SourceLocation Loc,
                                       OpenMPDirectiveKind Kind, bool EmitChecks,
                                       bool ForceSimpleCall) {
@@ -2489,19 +2508,7 @@ void CGOpenMPRuntime::emitBarrierCall(CodeGenFunction &CGF, SourceLocation Loc,
   // thread_id);
   llvm::Value *Args[] = {emitUpdateLocation(CGF, Loc, Flags),
                          getThreadID(CGF, Loc)};
-  // A barrier is a cancellation point of the innermost enclosing parallel
-  // region. Taskgroup, target data and scope constructs can enclose a barrier,
-  // but a barrier does not see the cancellation of a taskgroup: look past their
-  // inlined regions to the region that encloses them.
-  while (auto *InlinedInfo =
-             dyn_cast_or_null<CGOpenMPInlinedRegionInfo>(OMPRegionInfo)) {
-    if (InlinedInfo->getDirectiveKind() != OMPD_taskgroup &&
-        InlinedInfo->getDirectiveKind() != OMPD_target_data &&
-        InlinedInfo->getDirectiveKind() != OMPD_scope)
-      break;
-    OMPRegionInfo =
-        dyn_cast_or_null<CGOpenMPRegionInfo>(InlinedInfo->getOldCSI());
-  }
+  OMPRegionInfo = getBarrierRegionInfo(OMPRegionInfo);
   if (OMPRegionInfo) {
     if (!ForceSimpleCall && OMPRegionInfo->hasCancel()) {
       llvm::Value *Result = CGF.EmitRuntimeCall(
@@ -2529,6 +2536,37 @@ void CGOpenMPRuntime::emitBarrierCall(CodeGenFunction &CGF, SourceLocation Loc,
   CGF.EmitRuntimeCall(OMPBuilder.getOrCreateRuntimeFunction(
                           CGM.getModule(), OMPRTL___kmpc_barrier),
                       Args);
+}
+
+void CGOpenMPRuntime::emitWorksharingCopyBarrier(CodeGenFunction &CGF,
+                                                 SourceLocation Loc) {
+  // No thread can cancel the construct before every thread has passed the
+  // barrier, but in a parallel region with a cancel construct a thread that
+  // waits in it after another thread has cancelled the region must leave the
+  // region, or it waits for ever. The OpenMPIRBuilder makes the barrier a
+  // cancellation point of the innermost parallel region on its finalization
+  // stack if that region has a cancel construct.
+  if (CGF.CGM.getLangOpts().OpenMPIRBuilder) {
+    emitBarrierCall(CGF, Loc, OMPD_unknown);
+    return;
+  }
+  // Look past the construct's own inlined region to the region that encloses
+  // it. A combined construct has none: its region is the parallel region's,
+  // whose cancel construct cancels the worksharing construct.
+  auto *OwnInfo =
+      dyn_cast_or_null<CGOpenMPInlinedRegionInfo>(CGF.CapturedStmtInfo);
+  CGOpenMPRegionInfo *EnclosingInfo =
+      OwnInfo ? getBarrierRegionInfo(OwnInfo->getOldCSI()) : nullptr;
+  if (!EnclosingInfo || EnclosingInfo->getDirectiveKind() != OMPD_parallel ||
+      !EnclosingInfo->hasCancel()) {
+    emitBarrierCall(CGF, Loc, OMPD_unknown, /*EmitChecks=*/false,
+                    /*ForceSimpleCall=*/true);
+    return;
+  }
+  // Emit it as a barrier of the enclosing region: a cancelled thread goes
+  // through the cleanups of the construct's copies to the region's end.
+  CodeGenFunction::CGCapturedStmtRAII CapInfoRAII(CGF, OwnInfo->getOldCSI());
+  emitBarrierCall(CGF, Loc, OMPD_unknown);
 }
 
 void CGOpenMPRuntime::emitErrorCall(CodeGenFunction &CGF, SourceLocation Loc,

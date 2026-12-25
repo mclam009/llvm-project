@@ -903,6 +903,13 @@ public:
                                bool EmitChecks = true,
                                bool ForceSimpleCall = false);
 
+  /// Emit the barrier that a worksharing construct needs between the copies
+  /// of its firstprivate or linear variables and its loop, or before the final
+  /// copies of its lastprivate conditional variables. It is no cancellation
+  /// point of the construct, but in a parallel region with a cancel construct
+  /// it is one of the region.
+  void emitWorksharingCopyBarrier(CodeGenFunction &CGF, SourceLocation Loc);
+
   /// Check if the specified \a ScheduleKind is static non-chunked.
   /// This kind of worksharing directive is emitted without outer loop.
   /// \param ScheduleKind Schedule kind specified in the 'schedule' clause.
