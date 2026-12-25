@@ -5312,6 +5312,14 @@ kmp_team_t *__kmp_allocate_team(kmp_root_t *root, int new_nproc, int max_nproc,
               balign[b].bb.wait_flag = KMP_BARRIER_SWITCH_TO_OWN_FLAG;
             }
             KMP_CHECK_UPDATE(balign[b].bb.leaf_kids, 0);
+            // Have the hierarchical barrier set the thread's data up again when
+            // the team grows. Back at the size it had, the thread would find
+            // the same team, size and tid and keep no leaf children: at its
+            // next hierarchical barrier of any type it would neither wait for
+            // its leaves nor release them.
+            // A thread that begins its on-core wait after the check above sees
+            // the cleared team and switches, as a thread put in the pool does.
+            balign[b].bb.team = NULL;
           }
         }
       }
@@ -5366,7 +5374,11 @@ kmp_team_t *__kmp_allocate_team(kmp_root_t *root, int new_nproc, int max_nproc,
         kmp_balign_t *balign = other_threads[f]->th.th_bar;
         for (b = 0; b < bs_last_barrier; ++b) {
           balign[b].bb.b_arrived = team->t.t_bar[b].b_arrived;
-          KMP_DEBUG_ASSERT(balign[b].bb.wait_flag != KMP_BARRIER_PARENT_FLAG);
+          // A kept thread that began its on-core wait after the shrink looked
+          // at its wait_flag can still wait on its parent's flag. The shrink
+          // cleared its barrier team, so it switches at its next check.
+          KMP_DEBUG_ASSERT(balign[b].bb.wait_flag != KMP_BARRIER_PARENT_FLAG ||
+                           balign[b].bb.team == NULL);
 #if USE_DEBUGGER
           balign[b].bb.b_worker_arrived = team->t.t_bar[b].b_team_arrived;
 #endif
