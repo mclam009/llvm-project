@@ -3776,11 +3776,16 @@ convertOmpTaskloopContextOp(omp::TaskloopContextOp contextOp,
   }
 
   // firstprivate copy region
+  // A taskloop needs no barrier after its copies, whatever private_barrier
+  // says: the encountering thread makes them before it creates the tasks, and
+  // the task duplication function copies them into each task. The other
+  // threads of the team need not encounter the taskloop at all (an orphaned
+  // taskloop called from a single construct), so a barrier could hang.
   setInsertPointForPossiblyEmptyBlock(builder, copyBlock);
   if (failed(copyFirstPrivateVars(
           contextOp, builder, moduleTranslation, privateVarsInfo.mlirVars,
           taskStructMgr.getLLVMPrivateVarGEPs(), privateVarsInfo.privatizers,
-          contextOp.getPrivateNeedsBarrier())))
+          /*insertBarrier=*/false)))
     return llvm::failure();
 
   // Resolve and validate reduction / in_reduction declarations up front.
@@ -4076,10 +4081,11 @@ convertOmpTaskloopContextOp(omp::TaskloopContextOp contextOp,
       // through a stack allocated structure.
     }
 
+    // No barrier: the runtime calls this once for each task that it creates.
     if (failed(copyFirstPrivateVars(contextOp.getOperation(), builder,
                                     moduleTranslation, srcGEPs, destGEPs,
                                     privateVarsInfo.privatizers,
-                                    contextOp.getPrivateNeedsBarrier())))
+                                    /*insertBarrier=*/false)))
       return llvm::make_error<PreviouslyReportedError>();
 
     return builder.saveIP();
