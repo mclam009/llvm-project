@@ -675,8 +675,12 @@ int __kmp_test_ticket_lock(kmp_ticket_lock_t *lck, kmp_int32 gtid) {
   kmp_uint32 my_ticket = std::atomic_load_explicit(&lck->lk.next_ticket,
                                                    std::memory_order_relaxed);
 
+  // Acquire: the previous holder released the lock by incrementing
+  // now_serving, and the CAS below acquires next_ticket, which no release
+  // writes, so only this load orders the previous critical section before
+  // ours.
   if (std::atomic_load_explicit(&lck->lk.now_serving,
-                                std::memory_order_relaxed) == my_ticket) {
+                                std::memory_order_acquire) == my_ticket) {
     kmp_uint32 next_ticket = my_ticket + 1;
     if (std::atomic_compare_exchange_strong_explicit(
             &lck->lk.next_ticket, &my_ticket, next_ticket,
